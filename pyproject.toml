@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tinygpt"
+version = "0.0.1"
+description = "A small GPT-style LLM built from scratch in plain PyTorch: BPE tokenizer, pretraining, SFT, DPO/GRPO, KV-cache inference and a tool-using agent."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Kamal" }]
+keywords = ["llm", "transformer", "gpt", "pytorch", "from-scratch", "moe", "muon"]
+# torch is listed but install it FIRST with the right CUDA wheel (see docs/SETUP.md),
+# otherwise pip may pull a build that does not support your GPU.
+dependencies = [
+    "torch>=2.4",
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tinygpt"]
+
+# ---------------------------------------------------------------- pytest
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "slow: takes more than a few seconds on CPU",
+    "gpu: needs a CUDA device (skipped in CI)",
+]
+
+# ---------------------------------------------------------------- ruff (lint + format)
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+ignore = [
+    "RUF001", "RUF002", "RUF003",  # allow unicode (·, →, β) in strings/comments: math notation
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["tinygpt"]

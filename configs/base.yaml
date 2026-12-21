@@ -1,0 +1,50 @@
+# Base config: the default ~19M-parameter dense model.
+# Every value here equals the dataclass default in src/tinygpt/config.py; it is written out so
+# the whole run is readable in one place. Other configs `extends:` this file and override.
+
+model:
+  vocab_size: 16384
+  seq_len: 1024
+  d_model: 384
+  n_layer: 8
+  n_head: 6
+  n_kv_head: 2          # GQA: 3 query heads share each KV head
+  ffn_dim: null         # → 1024 (≈ 8/3 · d_model, rounded to 64)
+  rope_theta: 10000.0
+  qk_norm: true
+  tie_embeddings: true
+  norm_eps: 1.0e-6
+  init_std: 0.02
+  attn_impl: sdpa
+
+data:
+  dataset: tinystories
+  data_dir: data
+  tokenizer_path: artifacts/tokenizer/tok16k.json
+
+optim:
+  name: adamw
+  lr: 3.0e-3
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  weight_decay: 0.1
+  grad_clip: 1.0
+  schedule: wsd
+  warmup_steps: 200
+  decay_frac: 0.2
+  min_lr_ratio: 0.0
+
+train:
+  run_name: base
+  out_dir: runs
+  seed: 1337
+  device: auto
+  precision: auto
+  compile: false
+  micro_batch_size: 16
+  grad_accum_steps: 4      # 16 × 4 × 1024 = 65,536 tokens per optimizer step
+  max_steps: 5000
+  log_interval: 10
+  eval_interval: 250
+  eval_steps: 20
+  ckpt_interval: 500

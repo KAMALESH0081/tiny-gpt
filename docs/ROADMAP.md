@@ -1,0 +1,142 @@
+# Roadmap
+
+> **Motto:** build every stage of a ChatGPT-style model from scratch, and make each stage
+> *as fast and as sample-efficient as modern practice allows* on free hardware.
+
+The guiding order for every component is **correct → fast → clever**:
+
+1. **Correct:** a readable reference implementation with tests (CPU, tiny config).
+2. **Fast:** profile it, then apply systems optimizations (AMP, compile, fused/foreach ops, DDP).
+   Measure tokens/sec and MFU before and after.
+3. **Clever:** algorithmic upgrades (Muon, WSD, MoE, MLA, MTP), adopted only if an
+   ablation shows they help *at our scale*. Otherwise we keep the result as a documented negative finding.
+
+Each phase ends with: ✅ tests green · 📊 numbers in [EXPERIMENTS.md](EXPERIMENTS.md) ·
+🧠 a learning note in [learning/](learning/) · a git tag `phase-N`.
+
+Status legend: ⬜ not started · 🟨 in progress · ✅ done
+
+---
+
+## Part A: Foundations
+
+### Phase 0: Scaffold ✅
+- [x] `src/` package layout, `pyproject.toml`, ruff, pytest, CI on GitHub Actions
+- [x] Typed YAML config system (`extends:`, dotted CLI overrides, strict keys)
+- [x] Device/precision resolver (knows Pascal vs Turing vs Ampere), seeding
+- [x] Docs: README, CLAUDE.md, ROADMAP, ARCHITECTURE, DECISIONS, EXPERIMENTS, SETUP
+- **Learn:** why typed configs + strict keys prevent silent experiment bugs.
+
+### Phase 1: Byte-level BPE tokenizer ⬜
+- [ ] GPT-4-style regex pre-tokenization (split digits, punctuation, whitespace)
+- [ ] Byte-level BPE training with **incremental pair-count updates** (only re-count pairs
+      touched by a merge) over *unique* pre-token chunks with counts. This is the core speed trick:
+      roughly O(merges × affected words) instead of O(merges × corpus).
+- [ ] Encoder with merge-rank lookup + per-chunk LRU cache; batch encode with `multiprocessing`
+- [ ] Special tokens: `<|bos|> <|eos|> <|pad|> <|user|> <|assistant|> <|system|> <|tool_call|> <|tool_result|> <|end|>`
+- [ ] Vocab padded to a multiple of 64; save/load as JSON
+- [ ] Tests: exact round-trip on random unicode/bytes, special tokens never split, merges deterministic
+- **Optimization metric:** train time on 100 MB, encode throughput (MB/s) vs naive version.
+- **Learn:** why byte-level (no `<unk>`), why regex pre-split, compression ratio (bytes/token).
+
+### Phase 2: Data pipeline ⬜
+- [ ] Download TinyStories + FineWeb-Edu sample (raw files only)
+- [ ] Clean: unicode normalization, length/quality filters, **exact dedup** (hash) and
+      **near-dedup** (MinHash-LSH, own implementation)
+- [ ] Parallel tokenization → `uint16` shards + `<|eos|>` between documents; train/val split
+- [ ] Loader: `np.memmap` random windows, pinned memory, `non_blocking` H2D copies, background prefetch
+- [ ] Tests: shard round-trip, no train/val overlap, loader determinism with seed
+- **Learn:** why memmap (zero-copy, OS page cache), why uint16 (vocab < 65,536 → half the disk/RAM of int32).
+
+### Phase 3: Baseline dense GPT (reference) ⬜
+- [ ] RMSNorm (pre-norm), RoPE, SwiGLU, GQA, QK-Norm, no biases, tied embeddings
+- [ ] Attention: hand-written reference **and** `F.scaled_dot_product_attention` fast path
+- [ ] Init: std 0.02, residual output projections scaled by 1/√(2·n_layer) (GPT-2)
+- [ ] KV cache + sampling (temperature, top-k, top-p, min-p)
+- [ ] Tests: shapes; causality (changing token t never changes logits < t); manual == SDPA;
+      KV-cache output == full recompute; overfit one batch to ~0 loss; param count == config estimate
+- **Learn:** what each of RoPE/GQA/QK-Norm/SwiGLU fixes, and how big the KV cache is.
+
+### Phase 4: Training engine v1 ⬜
+- [ ] Hand-written **AdamW** (decoupled weight decay; no decay on norms/gains)
+- [ ] LR schedules: warmup + cosine, **WSD** (warmup-stable-decay)
+- [ ] Grad accumulation, grad clipping, fp16 autocast + loss scaling, logit z-loss option
+- [ ] Checkpoint/resume: model, optimizer, scaler, RNG states, step, data position (resume is bit-exact)
+- [ ] Logging: CSV + TensorBoard (loss, val loss, **bits-per-byte**, grad-norm, LR, tokens/s, MFU)
+- [ ] Kaggle launcher notebook (clone → install → resume from last checkpoint)
+- [ ] First real run: baseline on TinyStories (~100M tokens)
+- **Learn:** loss scaling, why WSD lets you branch/resume cheaply, how to read a loss curve.
+
+## Part B: Make it fast
+
+### Phase 5: Performance pass ⬜
+Every item is measured (tokens/s, memory, MFU) in a benchmark table, on the T4 and the 1060.
+- [ ] Profile with `torch.profiler`; find the real bottleneck before optimizing
+- [ ] `torch.compile` (T4 only; Pascal is unsupported by Triton)
+- [ ] **DDP on Kaggle's 2×T4** with `torch.distributed` (own launcher, gradient sync via `no_sync` during accumulation)
+- [ ] Foreach/fused optimizer math (`torch._foreach_*`), fewer kernel launches
+- [ ] Chunked cross-entropy (never materialize full `B×T×V` fp32 logits)
+- [ ] Activation (gradient) checkpointing as a memory/speed trade-off flag
+- [ ] Shape hygiene: dims multiples of 64, static shapes for compile, `set_to_none` grads
+- [ ] (Optional) Document-aware attention masking for packed sequences
+- **Learn:** compute-bound vs memory-bound, what MFU means on a T4 (65 TFLOPS fp16 peak).
+
+## Part C: Make it clever (ablations)
+
+### Phase 6: Optimizer & recipe ablations ⬜
+Tiny proxy model (~2–5M) for sweeps, then confirm on the 19M model. Fixed-token **and** fixed-time comparisons.
+- [ ] **Muon** (Newton–Schulz orthogonalized momentum) for matrices + AdamW for embeddings/norms
+- [ ] LR sweep per optimizer; μP-style width transfer check (does the best LR transfer from width 128 → 384?)
+- [ ] Cosine vs WSD; batch-size sweep (critical batch size)
+- [ ] Small-model tricks: logit soft-capping, z-loss, untied head with zero init, ReLU² vs SwiGLU
+- [ ] Tokenizer size ablation (8k vs 16k vs 32k), compared in **bits-per-byte**, not loss
+- **Deliverable:** ablation table #1 (recipe).
+
+### Phase 7: Architecture variants ⬜
+Each is a config flag with its own tests; compared at equal active params and equal tokens.
+- [ ] **MLA** (DeepSeek-V2): low-rank KV compression with decoupled RoPE; measure KV-cache size
+- [ ] **DeepSeekMoE**: fine-grained routed experts + shared expert, top-k routing,
+      aux-loss-free load balancing (bias update), router z-loss, expert-load logging
+- [ ] **MTP** (DeepSeek-V3): multi-token prediction auxiliary head
+- [ ] Sliding-window attention layers (local/global interleave)
+- **Deliverable:** ablation table #2 (architecture). Honest note: at ~20M params, small or no gains are a valid result.
+
+### Phase 8: Main pretraining run ⬜
+- [ ] Best recipe + architecture from Phases 6–7, ~0.5–1B tokens (TinyStories + FineWeb-Edu mix)
+- [ ] Multi-session Kaggle run with resume; final WSD decay on a high-quality data mix
+- **Deliverable:** final base model, loss curves, sample generations.
+
+## Part D: Post-training
+
+### Phase 9: SFT ⬜
+- [ ] Chat template with role tokens; loss masked to assistant tokens only
+- [ ] Data: small chat subset + **synthetic tool-calling dialogues** from own generators
+      (calculator, unit converter, search stub, date tool); multi-turn up to 4 exchanges
+- [ ] Packing of short conversations; eval: held-out tool-call format/argument accuracy
+
+### Phase 10: Preference & RL ⬜
+- [ ] **DPO** (or SimPO, which needs no reference model and is cheaper) on preference pairs built from SFT samples
+- [ ] **GRPO** (DeepSeekMath/R1) with verifiable rewards: valid JSON, correct tool, correct args, final answer
+- [ ] Eval: tool accuracy before/after each stage
+
+## Part E: Ship it
+
+### Phase 11: Inference & agent ⬜
+- [ ] Batched KV-cache generation, streaming CLI chat
+- [ ] Agent loop: generate → parse `<|tool_call|>{json}` → run tool → `<|tool_result|>` → continue (≤ 4 rounds)
+- [ ] Own int8 weight-only quantization (per-channel scales); quality vs speed table
+- [ ] Small web demo (Gradio or a static page plus a tiny server; hosting decided later)
+
+### Phase 12: Write-up ⬜
+- [ ] README results section: charts, ablation tables, demo GIF
+- [ ] Model card + publish weights (optional, HF Hub)
+- [ ] LinkedIn/X post draft
+
+---
+
+## Stretch / parked (only if time remains)
+- Block recursion / looped shared layers (Universal Transformer style)
+- YaRN / NTK context extension
+- Own fp16 loss scaler replacing `torch.amp.GradScaler`
+- Speculative decoding with a 2M draft model
+- Full PPO RLHF: **removed** (too heavy at this size; GRPO covers the RL lesson)

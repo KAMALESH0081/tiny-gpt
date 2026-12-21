@@ -1,0 +1,5 @@
+# Normalize line endings: LF in the repo, so Windows and Linux (Kaggle/CI) agree.
+* text=auto eol=lf
+*.ipynb linguist-documentation
+*.png binary
+*.gif binary

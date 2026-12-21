@@ -1,0 +1,26 @@
+# Tiny config for CPU unit tests and laptop debugging: runs in seconds, no GPU needed.
+extends: base.yaml
+
+model:
+  vocab_size: 512
+  seq_len: 64
+  d_model: 64
+  n_layer: 2
+  n_head: 4
+  n_kv_head: 2
+  attn_impl: manual       # exercise the reference implementation
+
+optim:
+  warmup_steps: 5
+
+train:
+  run_name: debug_cpu
+  device: cpu
+  precision: fp32
+  micro_batch_size: 4
+  grad_accum_steps: 1
+  max_steps: 20
+  log_interval: 1
+  eval_interval: 10
+  eval_steps: 2
+  ckpt_interval: 10

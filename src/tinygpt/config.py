@@ -1,0 +1,337 @@
+"""Typed, YAML-driven configuration for every tinygpt run.
+
+Design (see docs/DECISIONS.md, D-002):
+  * One source of truth: nested dataclasses. Defaults live here, YAML files only override them.
+  * Strict: an unknown key (typo like ``n_layers``) is an error, not a silently ignored value.
+  * Composable: a YAML file may ``extends:`` one or more parent files (paths relative to itself).
+  * Overridable from the CLI with dotted keys: ``train.max_steps=100 model.n_layer=4``.
+  * Serializable: the resolved config is saved next to every checkpoint, so a run can be
+    reproduced exactly from its output folder.
+
+This module deliberately does NOT import torch, so configs can be loaded/validated anywhere
+(CI, laptop without torch, data-prep scripts).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import types
+from dataclasses import dataclass, field, fields, is_dataclass
+from pathlib import Path
+from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
+
+import yaml
+
+
+class ConfigError(ValueError):
+    """Raised for any invalid configuration (unknown key, wrong type, failed validation)."""
+
+
+# --------------------------------------------------------------------------------------
+# Config sections. Only fields that are actually used by implemented code belong here;
+# each later phase adds its own fields (MoE, MLA, Muon, ...) when it lands.
+# --------------------------------------------------------------------------------------
+
+
+@dataclass
+class ModelConfig:
+    """Architecture hyper-parameters (Phase 3 baseline: a modern Llama-style dense GPT)."""
+
+    vocab_size: int = 16384  # padded to a multiple of 64 → efficient matmuls on GPU
+    seq_len: int = 1024  # maximum context length the model is trained on
+    d_model: int = 384  # residual stream width
+    n_layer: int = 8
+    n_head: int = 6  # query heads → head_dim = d_model / n_head = 64
+    n_kv_head: int = 2  # GQA (Ainslie et al., 2023): KV heads shared by groups of query heads
+    ffn_dim: int | None = None  # None → ~8/3·d_model rounded to 64 (SwiGLU keeps params ≈ 4·d FFN)
+    rope_theta: float = 10_000.0  # RoPE base frequency (Su et al., 2021)
+    qk_norm: bool = True  # RMSNorm on q and k: stabilises attention logits, helps in fp16
+    tie_embeddings: bool = True  # share token embedding and LM head (Press & Wolf, 2017)
+    norm_eps: float = 1e-6
+    init_std: float = 0.02
+    attn_impl: Literal["manual", "sdpa"] = "sdpa"  # "manual" is the reference; sdpa = fast path
+
+    def __post_init__(self) -> None:
+        if self.ffn_dim is None:
+            self.ffn_dim = _round_up(int(8 * self.d_model / 3), 64)
+        _check(self.d_model % self.n_head == 0, "model.d_model must be divisible by model.n_head")
+        _check(
+            self.n_head % self.n_kv_head == 0,
+            "model.n_head must be divisible by model.n_kv_head (GQA groups)",
+        )
+        _check(self.head_dim % 2 == 0, "head_dim must be even (RoPE rotates dimension pairs)")
+        _check(self.vocab_size > 0 and self.seq_len > 0, "vocab_size and seq_len must be > 0")
+
+    @property
+    def head_dim(self) -> int:
+        return self.d_model // self.n_head
+
+    def num_params_estimate(self) -> int:
+        """Analytic parameter count of the dense baseline (verified against the real model
+        in Phase 3 tests). Handy for sizing a config before writing any model code."""
+        d, hd = self.d_model, self.head_dim
+        attn = d * (self.n_head * hd) * 2 + d * (self.n_kv_head * hd) * 2  # q,o + k,v
+        mlp = 3 * d * self.ffn_dim  # SwiGLU: gate, up, down
+        norms = 2 * d + (2 * hd if self.qk_norm else 0)
+        per_layer = attn + mlp + norms
+        embed = self.vocab_size * d
+        head = 0 if self.tie_embeddings else self.vocab_size * d
+        return embed + self.n_layer * per_layer + d + head  # + final norm
+
+
+@dataclass
+class DataConfig:
+    """Where tokenized data lives (Phase 2 builds the .bin shards)."""
+
+    dataset: str = "tinystories"  # name of a folder under data_dir
+    data_dir: str = "data"
+    tokenizer_path: str = "artifacts/tokenizer/tok16k.json"
+
+
+@dataclass
+class OptimConfig:
+    """Optimizer + LR schedule (both hand-written, see docs/ROADMAP.md Phases 4 and 6)."""
+
+    name: Literal["adamw"] = "adamw"  # "muon" arrives in Phase 6
+    lr: float = 3e-3
+    betas: tuple[float, float] = (0.9, 0.95)  # β2=0.95: faster adaptation, standard for LLMs
+    eps: float = 1e-8
+    weight_decay: float = 0.1  # applied to matrices only, never to norms/embeddings' gains
+    grad_clip: float = 1.0
+    schedule: Literal["cosine", "wsd"] = "wsd"
+    warmup_steps: int = 200
+    decay_frac: float = 0.2  # WSD: fraction of training spent in the final decay
+    min_lr_ratio: float = 0.0
+
+    def __post_init__(self) -> None:
+        _check(self.lr > 0, "optim.lr must be > 0")
+        _check(0.0 <= self.decay_frac <= 1.0, "optim.decay_frac must be in [0, 1]")
+        _check(all(0.0 <= b < 1.0 for b in self.betas), "optim.betas must be in [0, 1)")
+
+
+@dataclass
+class TrainConfig:
+    """Training loop, precision and bookkeeping."""
+
+    run_name: str = "base"
+    out_dir: str = "runs"
+    seed: int = 1337
+    device: str = "auto"  # auto | cpu | cuda | cuda:1 | mps
+    precision: Literal["auto", "fp32", "fp16", "bf16"] = "auto"  # auto → best the GPU supports
+    compile: bool = False  # torch.compile needs a GPU with compute capability ≥ 7.0 (not GTX 1060)
+    micro_batch_size: int = 16
+    grad_accum_steps: int = 4
+    max_steps: int = 5000
+    log_interval: int = 10
+    eval_interval: int = 250
+    eval_steps: int = 20
+    ckpt_interval: int = 500
+
+    def __post_init__(self) -> None:
+        _check(self.micro_batch_size > 0, "train.micro_batch_size must be > 0")
+        _check(self.grad_accum_steps > 0, "train.grad_accum_steps must be > 0")
+        _check(self.max_steps > 0, "train.max_steps must be > 0")
+
+
+@dataclass
+class Config:
+    """Root config: one object describes a whole run."""
+
+    model: ModelConfig = field(default_factory=ModelConfig)
+    data: DataConfig = field(default_factory=DataConfig)
+    optim: OptimConfig = field(default_factory=OptimConfig)
+    train: TrainConfig = field(default_factory=TrainConfig)
+
+    @property
+    def tokens_per_step(self) -> int:
+        t = self.train
+        return t.micro_batch_size * t.grad_accum_steps * self.model.seq_len
+
+
+# --------------------------------------------------------------------------------------
+# Loading / saving
+# --------------------------------------------------------------------------------------
+
+
+def load_config(path: str | Path | None = None, overrides: list[str] | None = None) -> Config:
+    """Build a Config from (optional) YAML file + (optional) ``key.sub=value`` overrides."""
+    raw: dict[str, Any] = _load_yaml_tree(Path(path)) if path is not None else {}
+    for item in overrides or []:
+        _deep_merge(raw, _parse_override(item))
+    return _build(Config, raw, "")
+
+
+def config_to_dict(cfg: Config) -> dict[str, Any]:
+    """Plain-dict view (tuples → lists) for YAML/JSON logging."""
+
+    def _plain(x: Any) -> Any:
+        if isinstance(x, dict):
+            return {k: _plain(v) for k, v in x.items()}
+        if isinstance(x, (list, tuple)):
+            return [_plain(v) for v in x]
+        return x
+
+    return _plain(dataclasses.asdict(cfg))
+
+
+def save_config(cfg: Config, path: str | Path) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(config_to_dict(cfg), sort_keys=False), encoding="utf-8")
+
+
+# --------------------------------------------------------------------------------------
+# Internals
+# --------------------------------------------------------------------------------------
+
+
+def _check(cond: bool, msg: str) -> None:
+    if not cond:
+        raise ConfigError(msg)
+
+
+def _round_up(x: int, multiple: int) -> int:
+    return ((x + multiple - 1) // multiple) * multiple
+
+
+def _load_yaml_tree(path: Path, _stack: tuple[Path, ...] = ()) -> dict[str, Any]:
+    """Load a YAML file, recursively resolving ``extends:`` (parents first, child wins)."""
+    path = path.resolve()
+    if path in _stack:
+        chain = " -> ".join(p.name for p in (*_stack, path))
+        raise ConfigError(f"Cyclic 'extends' in configs: {chain}")
+    if not path.is_file():
+        raise ConfigError(f"Config file not found: {path}")
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        raise ConfigError(f"Top level of {path} must be a mapping")
+
+    parents = data.pop("extends", None) or []
+    if isinstance(parents, str):
+        parents = [parents]
+    merged: dict[str, Any] = {}
+    for parent in parents:
+        _deep_merge(merged, _load_yaml_tree(path.parent / parent, (*_stack, path)))
+    _deep_merge(merged, data)
+    return merged
+
+
+def _deep_merge(dst: dict[str, Any], src: dict[str, Any]) -> dict[str, Any]:
+    for key, val in src.items():
+        if isinstance(val, dict) and isinstance(dst.get(key), dict):
+            _deep_merge(dst[key], val)
+        else:
+            dst[key] = val
+    return dst
+
+
+def _parse_override(item: str) -> dict[str, Any]:
+    """``"model.n_layer=4"`` → ``{"model": {"n_layer": 4}}`` (value parsed as YAML)."""
+    if "=" not in item:
+        raise ConfigError(f"Override must look like key.sub=value, got {item!r}")
+    key, value = item.split("=", 1)
+    parts = key.strip().split(".")
+    if not all(parts):
+        raise ConfigError(f"Bad override key: {key!r}")
+    node: dict[str, Any] = {parts[-1]: yaml.safe_load(value)}
+    for part in reversed(parts[:-1]):
+        node = {part: node}
+    return node
+
+
+def _build(cls: type, data: Any, where: str) -> Any:
+    """Recursively turn a dict into dataclass ``cls``, rejecting unknown keys."""
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise ConfigError(f"'{where or 'root'}' must be a mapping, got {type(data).__name__}")
+    names = {f.name for f in fields(cls)}
+    unknown = sorted(set(data) - names)
+    if unknown:
+        raise ConfigError(
+            f"Unknown key(s) {unknown} in '{where or 'root'}'. Valid keys: {sorted(names)}"
+        )
+    hints = get_type_hints(cls)
+    kwargs = {}
+    for f in fields(cls):
+        if f.name not in data:
+            continue
+        key = f"{where}.{f.name}" if where else f.name
+        typ = hints[f.name]
+        if is_dataclass(typ):
+            kwargs[f.name] = _build(typ, data[f.name], key)
+        else:
+            kwargs[f.name] = _coerce(data[f.name], typ, key)
+    return cls(**kwargs)
+
+
+def _coerce(val: Any, typ: Any, key: str) -> Any:
+    """Check/convert a YAML scalar to the annotated type.
+
+    Gotcha this handles: PyYAML follows YAML 1.1, where ``3e-4`` (no dot) is a *string*,
+    not a float. We convert numeric strings for float/int fields instead of failing later.
+    """
+    origin = get_origin(typ)
+
+    if origin in (Union, types.UnionType):  # Optional[X] / X | None
+        args = get_args(typ)
+        if val is None and type(None) in args:
+            return None
+        errors = []
+        for arg in (a for a in args if a is not type(None)):
+            try:
+                return _coerce(val, arg, key)
+            except ConfigError as e:
+                errors.append(str(e))
+        raise ConfigError("; ".join(errors))
+
+    if origin is Literal:
+        if val not in get_args(typ):
+            raise ConfigError(f"{key}={val!r} must be one of {list(get_args(typ))}")
+        return val
+
+    if origin is tuple:
+        args = get_args(typ)
+        if not isinstance(val, (list, tuple)) or len(val) != len(args):
+            raise ConfigError(f"{key} must be a list of {len(args)} values, got {val!r}")
+        return tuple(
+            _coerce(v, a, f"{key}[{i}]") for i, (v, a) in enumerate(zip(val, args, strict=True))
+        )
+
+    if typ is bool:
+        if isinstance(val, bool):
+            return val
+        raise ConfigError(f"{key} must be true/false, got {val!r}")
+
+    if typ is int:
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+        if isinstance(val, float) and val.is_integer():  # e.g. 1e3 written for steps
+            return int(val)
+        if isinstance(val, str):
+            try:
+                return int(float(val)) if float(val).is_integer() else _fail(key, val, "int")
+            except ValueError:
+                pass
+        _fail(key, val, "int")
+
+    if typ is float:
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+        if isinstance(val, str):
+            try:
+                return float(val)
+            except ValueError:
+                pass
+        _fail(key, val, "float")
+
+    if typ is str:
+        if isinstance(val, str):
+            return val
+        _fail(key, val, "str")
+
+    return val  # types we don't specially handle pass through unchanged
+
+
+def _fail(key: str, val: Any, expected: str) -> Any:
+    raise ConfigError(f"{key} must be {expected}, got {val!r} ({type(val).__name__})")

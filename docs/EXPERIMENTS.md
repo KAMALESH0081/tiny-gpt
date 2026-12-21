@@ -1,0 +1,27 @@
+# Experiments log
+
+Every run that informs a decision goes here. Raw logs live in `runs/<run_name>/` (git-ignored);
+this file is the curated record.
+
+**Primary metric:** validation bits-per-byte (bpb), which is comparable across tokenizers.
+Also report val loss (nats/token), tokens/s, peak memory, and wall-clock.
+
+## Run log
+
+| Date | Run | Config / diff | Hardware | Tokens | Val bpb | Val loss | Tok/s | Notes |
+|---|---|---|---|---|---|---|---|---|
+| | | | | | | | | |
+
+## Benchmarks (Phase 5)
+
+| Change | Hardware | Tok/s | MFU | Peak mem | Δ vs previous |
+|---|---|---|---|---|---|
+| | | | | | |
+
+## Ablation tables (Phases 6–7)
+
+Fixed-token comparison at N tokens, plus fixed-time comparison at T minutes. ≥ 2 seeds where affordable.
+
+| Variant | Params (total/active) | Val bpb @ N tok | Val bpb @ T min | Verdict |
+|---|---|---|---|---|
+| | | | | |
