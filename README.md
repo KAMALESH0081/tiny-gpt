@@ -6,7 +6,7 @@ ChatGPT-style models, optimized as far as free GPUs allow.**
 > Tokenizer → pretraining → SFT → DPO / GRPO → KV-cache inference → tool-using agent.
 > No `nn.Transformer`, no HuggingFace model code, no `torch.optim`, no pretrained weights.
 
-[![CI](https://github.com/<your-username>/tiny-gpt/actions/workflows/ci.yml/badge.svg)](../../actions)
+[![CI](https://github.com/KAMALESH0081/tiny-gpt/actions/workflows/ci.yml/badge.svg)](https://github.com/KAMALESH0081/tiny-gpt/actions)
 
 ## Why
 This is a learning project with a high bar. Every component is written by hand, tested on CPU,
