@@ -1,0 +1,9 @@
+# Kaggle 2 x T4: the fastest setup Phase 5 found (docs/EXPERIMENTS.md): torch.compile + data parallel.
+# Launch: torchrun --standalone --nproc_per_node=2 scripts/train.py configs/kaggle_t4x2.yaml
+# (notebooks/kaggle/train_kaggle.py does this). Same 65,536 tokens/step on any number of GPUs, so
+# a checkpoint resumes on 1 or 2 GPUs. Not for the GTX 1060: Triton (torch.compile) needs sm_70+.
+extends: base.yaml
+
+train:
+  run_name: base-t4x2
+  compile: true

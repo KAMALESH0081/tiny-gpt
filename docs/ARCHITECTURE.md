@@ -13,20 +13,21 @@ tiny-gpt/
 ├── configs/                   YAML run configs (composable via `extends:`)
 │   ├── base.yaml              default ~19M dense model
 │   ├── debug_cpu.yaml         tiny model for tests/laptop
+│   ├── kaggle_t4x2.yaml       torch.compile + 2-GPU data parallel (fastest setup, Phase 5)
 │   └── experiments/           one file per ablation (added in Phases 6–7)
 │
 ├── src/tinygpt/               the library: importable, tested, no side effects on import
 │   ├── config.py              typed config dataclasses + YAML loader
 │   ├── tokenizer/             byte-level BPE (train, encode, decode, special tokens)
 │   ├── data/                  download, clean, dedup, tokenize → shards, loaders
-│   ├── model/                 layers (norm, rope, attention, mlp, moe, mla) + GPT
+│   ├── model/                 layers (norm, rope, attention, mlp, moe, mla), chunked loss, GPT
 │   ├── optim/                 AdamW, Muon, LR schedules
 │   ├── training/              trainer, checkpointing, DDP, AMP, logging
 │   ├── posttrain/             chat template, SFT, DPO, GRPO
 │   ├── inference/             sampling, KV cache, quantization, chat CLI
 │   ├── agent/                 tools + tool-call agent loop
 │   ├── eval/                  val loss, bits-per-byte, tool-call accuracy
-│   └── utils/                 device/precision, seeding, misc
+│   └── utils/                 device/precision, seeding, data-parallel helpers (dist), FLOPs/MFU (perf)
 │
 ├── scripts/                   thin CLI entry points: parse args → call the library
 ├── tests/                     pytest, mirrors src/ (test_<module>.py), CPU-only by default

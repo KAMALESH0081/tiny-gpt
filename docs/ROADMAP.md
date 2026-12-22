@@ -74,18 +74,18 @@ Status legend: ⬜ not started · 🟨 in progress · ✅ done
 
 ## Part B: Make it fast
 
-### Phase 5: Performance pass 🟨
-Every item is measured (tokens/s, memory, MFU) in a benchmark table, on the T4 and the 1060.
-- [x] Profile with `torch.profiler`; find the real bottleneck before optimizing (D-011: optimizer <1% of the step; matmuls only ~20% of GPU time; `torch.compile` = 1.77x)
-- [ ] `torch.compile` (T4 only; Pascal is unsupported by Triton)
-- [ ] **DDP on Kaggle's 2×T4** with `torch.distributed` (own launcher, gradient sync via `no_sync` during accumulation)
-- [ ] Foreach/fused optimizer math (`torch._foreach_*`), fewer kernel launches
-- [ ] Chunked cross-entropy (never materialize full `B×T×V` fp32 logits)
-- [ ] Activation (gradient) checkpointing as a memory/speed trade-off flag
-- [ ] Shape hygiene: dims multiples of 64, static shapes for compile, `set_to_none` grads
-- [ ] (Optional) Document-aware attention masking for packed sequences
-- **Learn:** compute-bound vs memory-bound, what MFU means on a T4 (65 TFLOPS fp16 peak).
-- **Status:** written and CPU-tested, T4 measurements still running: own data-parallel all-reduce (2 processes match 1 process; resumable on any GPU count, D-012), chunked cross-entropy, activation-checkpointing flag, `compile_mode`, GPU parity tests, `scripts/bench.py` (MFU, phase breakdown). Unticked boxes above stay unticked until measured on the T4.
+### Phase 5: Performance pass ✅
+Every item is measured (tokens/s, memory, MFU) in a benchmark table (docs/EXPERIMENTS.md), on the T4. The GTX 1060 run is still to do (command in docs/SETUP.md).
+- [x] Profile with `torch.profiler`; find the real bottleneck before optimizing (D-011: optimizer <1% of the step; matmuls only ~20% of eager GPU time)
+- [x] `torch.compile` (T4 only; Pascal is unsupported by Triton): **1.66-1.87x**, memory 7.0 -> 3.7 GB, fp16 gradients match eager (GPU parity tests)
+- [x] **Data parallel on Kaggle's 2×T4** with our own gradient all-reduce (once per step, before clipping; same trajectory on any GPU count, D-012): 1.84-1.91x scaling, all-reduce 4.6% of the step
+- [x] Foreach/fused optimizer math (`torch._foreach_*`): implemented and tested, **no gain** (AdamW is memory-bandwidth-bound), off by default
+- [x] Chunked cross-entropy: -1.0 GB compiled / -2.7 GB eager for 4-13% speed, off by default
+- [x] Activation (gradient) checkpointing flag: -2.9 GB for -23% speed, off by default
+- [x] Shape hygiene: dims multiples of 64 (tested), static shapes for compile, `set_to_none` grads
+- [ ] (Optional) Document-aware attention masking for packed sequences: skipped, see D-013
+- **Learn:** compute-bound vs memory-bound, what MFU means on a T4 (65 TFLOPS fp16 peak). Study note: docs/learning/05-performance.md.
+- **Result:** one T4 eager 47k tok/s (10.9% MFU) -> **2×T4 compiled 149-175k tok/s** (3.2-3.4x). On real data the training loop sustains **160.9k tok/s** with the same loss curve as the first run (val bpb 0.8212 vs 0.8236 at step 250). One epoch of TinyStories: 2.34 h -> about 40 min. Next ceilings: attention (30% of the compiled step, no FlashAttention on sm75) and the all-reduce (4.6%).
 
 ## Part C: Make it clever (ablations)
 

@@ -64,9 +64,9 @@ def _bench(cfg: Config, steps: int, warmup: int, profile: bool, dctx: DistContex
             broadcast_parameters(model)
         opt = AdamW(
             split_decay_groups(model, cfg.optim.weight_decay, cfg.optim.lr),
-            lr=cfg.optim.lr, betas=cfg.optim.betas, eps=cfg.optim.eps,
+            lr=cfg.optim.lr, betas=cfg.optim.betas, eps=cfg.optim.eps, foreach=cfg.optim.foreach,
         )  # fmt: skip
-        scaler = LossScaler(enabled=info.needs_loss_scaling)
+        scaler = LossScaler(enabled=info.needs_loss_scaling, foreach=cfg.optim.foreach)
         fwd = maybe_compile(model, t.compile, t.compile_mode, info)
         g = torch.Generator(device="cpu").manual_seed(0)
         x = torch.randint(0, m.vocab_size, (t.micro_batch_size, m.seq_len), generator=g).to(device)
@@ -140,7 +140,7 @@ def _bench(cfg: Config, steps: int, warmup: int, profile: bool, dctx: DistContex
                 for _ in range(3):
                     one_step(False)
                 _sync(device)
-            prof_table = prof.key_averages().table(sort_by="cuda_time_total", row_limit=15)
+            prof_table = prof.key_averages().table(sort_by="cuda_time_total", row_limit=22)
 
         tps = steps * cfg.tokens_per_step / dt  # global tokens: all ranks together
         peak_mem = torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else None
@@ -170,6 +170,11 @@ def run_variant(
     """Run one benchmark, then release GPU memory so the next variant starts clean."""
     try:
         return _bench(cfg, steps, warmup, profile, dctx or DistContext())
+    except (
+        Exception
+    ) as e:  # a failing variant (say, an unsupported compile mode) must not stop the rest
+        msg = f"{type(e).__name__}: {str(e)[:200]}"
+        return {"error": msg, "micro_batch": cfg.train.micro_batch_size}
     finally:
         gc.collect()
         if torch.cuda.is_available():
@@ -196,7 +201,8 @@ def main() -> None:
     p.add_argument("--variant", action="append", default=[], help="NAME:key=val,key=val")
     p.add_argument("--steps", type=int, default=20)
     p.add_argument("--warmup", type=int, default=5)
-    p.add_argument("--profile", action="store_true")
+    p.add_argument("--profile", action="store_true", help="profile every variant")
+    p.add_argument("--profile-only", metavar="NAME", help="profile just this variant")
     p.add_argument("--json")
     args = p.parse_args()
     dctx = init_distributed("auto")
@@ -209,7 +215,8 @@ def main() -> None:
     results = {}
     for name, ov in variants:
         cfg = load_config(args.config, args.overrides + ov)
-        r = run_variant(cfg, args.steps, args.warmup, args.profile, dctx)
+        prof = args.profile or name == args.profile_only
+        r = run_variant(cfg, args.steps, args.warmup, prof, dctx)
         results[name] = r
         if dctx.is_main:
             print(fmt_row(f"{name} x{dctx.world_size}", r), flush=True)

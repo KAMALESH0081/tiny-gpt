@@ -167,3 +167,28 @@ design question is correctness: the run must be reproducible and resumable no ma
 **Verification (CPU, gloo, `tests/test_distributed.py`).** 2 processes match 1 process after 12 steps (max weight
 difference < 1e-4); resuming a 2-process checkpoint on 1 process matches the straight single-process run; a
 deliberately wrong data split fails the test (weights differ by 0.04). NCCL on 2 x T4 is measured in EXPERIMENTS.md.
+
+### D-013: Phase 5 outcome: what is on by default and what is not (Accepted, 2026-12-22)
+**Measured on Kaggle T4s (docs/EXPERIMENTS.md, four sessions).**
+| Idea | Result | Decision |
+|---|---|---|
+| `torch.compile` | 1.66-1.87x (mean 1.76x), memory 7.0 -> 3.7 GB, fp16 gradients match eager (cosine 0.999999) | **on** for T4 (`configs/kaggle_t4x2.yaml`); off on the GTX 1060 (Triton needs sm_70+) |
+| Data parallel, own all-reduce | 1.84-1.91x on 2 GPUs, all-reduce 4.6% of the step, same loss curve on real data | **on** with 2 GPUs (automatic under torchrun) |
+| Micro-batch | 16 best; 8 is -4%, 32 is -5% | keep 16 x accum 4 |
+| `optim.foreach` | +0.1% to +2.5%, inside the noise: AdamW is memory-bandwidth-bound (~23 passes over 76 MB) | **off**; kept, tested |
+| `model.ce_chunk_tokens` | -1.0 GB (compiled) / -2.7 GB (eager), costs 4-13% speed | **off**; for bigger vocabularies, models or the 6 GB GTX 1060 |
+| `model.checkpoint_blocks` | -2.9 GB, -23% speed | **off**; for bigger models |
+| `compile_mode=max-autotune-no-cudagraphs` | no gain, first step 161 s | not used (T4 has too few SMs for GEMM autotune) |
+| `compile_mode=reduce-overhead` (CUDA graphs) | crashes with gradient accumulation; and the GPU is the bottleneck, not launches | not used |
+
+**What is left (not done on purpose).** (1) Overlapping the all-reduce with the last backward pass could recover at most
+4.6%; it needs bucketing hooks like DDP and is not worth the complexity at this size. (2) Attention is 30% of the compiled
+step; a T4 has no FlashAttention, and a custom kernel is out of scope. (3) Document-aware attention masking (optional in
+the roadmap) is skipped: TinyStories documents are short and separated by `<|eos|>`, and the first run reached 0.486 bpb
+without it; revisit in Phase 8 if packed-document leakage matters. (4) The GTX 1060 has not been measured; the command
+is in docs/SETUP.md.
+
+**Method lessons.** Compare only rows from the same Kaggle session (the same code varied by ~10% between sessions); put the
+risky variants last; warm up before timing (the first compiled step costs 25-35 s); synchronise around phases;
+synthetic tokens are fine for step cost; always check optimized paths against the plain path (tests on CPU, parity tests on the GPU).
+

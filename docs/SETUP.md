@@ -65,3 +65,16 @@ gh repo create tiny-gpt --public --source . --remote origin --push
 - Check the **Actions** tab: CI should go green.
 - Repo **About** (gear icon): add topics `llm transformer pytorch from-scratch gpt moe`.
 - Tag each finished phase: `git tag phase-0 && git push --tags`.
+
+## Measuring on the GTX 1060 (home PC)
+Phase 5 measured everything on Kaggle T4s; the 1060 (Pascal, sm_61, 6 GB) is still to do. It has no tensor cores, no
+bf16, no `torch.compile` (Triton needs sm_70+), and its fp16 rate is only 1/64 of fp32, so fp16 may even be slower
+than fp32 there. A micro-batch of 16 needs 7 GB eagerly, so use 8 (3.7 GB) or the chunked loss. After installing a
+cu126-or-older torch wheel:
+```powershell
+python scripts/bench.py configs/base.yaml train.micro_batch_size=8 train.grad_accum_steps=8 --steps 10 --warmup 3 `
+  --variant fp32:train.precision=fp32 `
+  --variant mb16_chunked:train.micro_batch_size=16,train.grad_accum_steps=4,model.ce_chunk_tokens=4096
+```
+Paste the printed rows into the Benchmarks table in [EXPERIMENTS.md](EXPERIMENTS.md), and note in the same place which
+precision (fp16 or fp32) is faster on this card.

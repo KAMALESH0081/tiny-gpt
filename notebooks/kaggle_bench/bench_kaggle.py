@@ -1,6 +1,6 @@
 """Kaggle launcher for the Phase 5 checks: GPU parity tests, then 1-GPU and 2-GPU benchmarks.
 
-Needs only the code dataset (synthetic tokens, no training data). About 10-15 minutes in total,
+Needs only the code dataset (synthetic tokens, no training data). About 5-10 minutes in total,
 not a training run. Each stage is a subprocess with a timeout, so a hang cannot eat the session.
 Edit the stages below to measure other changes; everything printed ends up in the kernel log.
 """
@@ -33,14 +33,19 @@ def run(title: str, cmd: list[str], timeout: int) -> None:
 
 BASE = "configs/base.yaml"
 BENCH = ["scripts/bench.py", BASE, "--steps", "20", "--warmup", "5"]
-COMPILE = "compile:train.compile=true"
-COMPILE_MB32 = "compile_mb32:train.compile=true,train.micro_batch_size=32,train.grad_accum_steps=2"
 
+
+def variant(name: str, *overrides: str) -> list[str]:
+    return ["--variant", f"{name}:" + ",".join(overrides)]
+
+
+# Round 3 measured foreach, chunked loss, checkpointing and the compile modes (docs/EXPERIMENTS.md).
+# This round: where does the *compiled* step spend its time, and is a smaller micro-batch better?
 run(
-    "GPU tests: fp16 and torch.compile match eager",
-    [py, "-m", "pytest", "tests/test_gpu.py", "-q", "-s", "-p", "no:cacheprovider"],
-    1200,
-)
-run("1 GPU", [py, *BENCH, "--variant", COMPILE, "--variant", COMPILE_MB32], 1200)
-TORCHRUN = [py, "-m", "torch.distributed.run", "--standalone", "--nproc_per_node=2"]
-run("2 GPUs, data parallel (own all-reduce)", [*TORCHRUN, *BENCH, "--variant", COMPILE], 1200)
+    "1 GPU: profile of the compiled step",
+    [py, *BENCH, *variant("compile", "train.compile=true"),
+     *variant("compile_mb8", "train.compile=true", "train.micro_batch_size=8",
+              "train.grad_accum_steps=8"),
+     "--profile-only", "compile"],
+    1500,
+)  # fmt: skip

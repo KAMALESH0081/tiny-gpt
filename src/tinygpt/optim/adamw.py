@@ -44,7 +44,9 @@ class AdamW:
         betas: tuple[float, float] = (0.9, 0.95),
         eps: float = 1e-8,
         weight_decay: float = 0.1,
+        foreach: bool = False,
     ) -> None:
+        self.foreach = foreach
         params = list(params)
         if params and not isinstance(params[0], dict):
             params = [{"params": params}]
@@ -65,10 +67,13 @@ class AdamW:
             lr, (b1, b2) = group["lr"], group["betas"]
             eps, wd = group["eps"], group["weight_decay"]
             bias1, bias2 = 1 - b1**t, 1 - b2**t
+            if self.foreach:
+                self._step_group_foreach(group, lr, b1, b2, eps, wd, bias1, bias2)
+                continue
             for p in group["params"]:
                 if p.grad is None:
                     continue
-                st = self.state.setdefault(p, {"m": torch.zeros_like(p), "v": torch.zeros_like(p)})
+                st = self._state_for(p)
                 g = p.grad
                 st["m"].mul_(b1).add_(g, alpha=1 - b1)  # m ← β1·m + (1-β1)·g
                 st["v"].mul_(b2).addcmul_(g, g, value=1 - b2)  # v ← β2·v + (1-β2)·g²
@@ -76,6 +81,33 @@ class AdamW:
                 if wd:
                     p.mul_(1 - lr * wd)  # decoupled weight decay
                 p.addcdiv_(st["m"], denom, value=-lr / bias1)  # p ← p - lr·m̂/(√v̂+eps)
+
+    def _state_for(self, p: torch.Tensor) -> dict[str, torch.Tensor]:
+        return self.state.setdefault(p, {"m": torch.zeros_like(p), "v": torch.zeros_like(p)})
+
+    def _step_group_foreach(self, group, lr, b1, b2, eps, wd, bias1, bias2) -> None:
+        """The same update as the loop above, applied to ALL tensors of the group at once.
+
+        The loop launches ~10 tiny GPU kernels per parameter (~80 tensors in the base model). Once
+        ``torch.compile`` speeds up the forward and backward, that launch overhead is a visible
+        share of the step. ``torch._foreach_*`` fuses the per-tensor ops into multi-tensor kernels.
+        """
+        params = [p for p in group["params"] if p.grad is not None]
+        if not params:
+            return
+        grads = [p.grad for p in params]
+        ms = [self._state_for(p)["m"] for p in params]
+        vs = [self._state_for(p)["v"] for p in params]
+        torch._foreach_mul_(ms, b1)
+        torch._foreach_add_(ms, grads, alpha=1 - b1)  # m ← β1·m + (1-β1)·g
+        torch._foreach_mul_(vs, b2)
+        torch._foreach_addcmul_(vs, grads, grads, value=1 - b2)  # v ← β2·v + (1-β2)·g²
+        denom = torch._foreach_div(vs, bias2)
+        torch._foreach_sqrt_(denom)
+        torch._foreach_add_(denom, eps)
+        if wd:
+            torch._foreach_mul_(params, 1 - lr * wd)  # decoupled weight decay
+        torch._foreach_addcdiv_(params, ms, denom, value=-lr / bias1)
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         for group in self.param_groups:

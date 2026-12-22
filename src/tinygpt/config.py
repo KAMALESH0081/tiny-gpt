@@ -114,6 +114,9 @@ class OptimConfig:
     warmup_steps: int = 200
     decay_frac: float = 0.2  # WSD: fraction of training spent in the final decay
     min_lr_ratio: float = 0.0
+    # Multi-tensor (torch._foreach_*) AdamW update and gradient clipping: a handful of kernel
+    # launches instead of ~10 per parameter tensor. Same math as the loop version (tests compare).
+    foreach: bool = False
 
     def __post_init__(self) -> None:
         _check(self.lr > 0, "optim.lr must be > 0")

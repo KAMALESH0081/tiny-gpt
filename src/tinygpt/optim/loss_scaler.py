@@ -26,7 +26,9 @@ class LossScaler:
         growth_factor: float = 2.0,
         backoff_factor: float = 0.5,
         min_scale: float = 1.0,
+        foreach: bool = False,
     ) -> None:
+        self.foreach = foreach  # multi-tensor norm and rescale (torch._foreach_*): fewer launches
         self.enabled = enabled
         self.scale = init_scale if enabled else 1.0
         self.growth_interval, self.growth_factor = growth_interval, growth_factor
@@ -49,9 +51,11 @@ class LossScaler:
         grads = [p.grad for p in params if p.grad is not None]
         if not grads:
             return 0.0, True
-        total = torch.linalg.vector_norm(
-            torch.stack([torch.linalg.vector_norm(g.float()) for g in grads])
-        )
+        if self.foreach:
+            norms = torch._foreach_norm(grads)
+        else:
+            norms = [torch.linalg.vector_norm(g.float()) for g in grads]
+        total = torch.linalg.vector_norm(torch.stack(norms))
         norm = total.item() / self.scale  # one GPU→CPU sync per optimizer step
         if norm != norm or norm == float("inf"):  # nan or inf
             self._backoff()
@@ -59,8 +63,11 @@ class LossScaler:
         coef = 1.0 / self.scale
         if max_norm > 0 and norm > max_norm:
             coef *= max_norm / (norm + 1e-6)
-        for g in grads:
-            g.mul_(coef)
+        if self.foreach:
+            torch._foreach_mul_(grads, coef)
+        else:
+            for g in grads:
+                g.mul_(coef)
         self._grow()
         return norm, True
 

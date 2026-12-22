@@ -105,9 +105,9 @@ def _train(cfg: Config, data_dir: str | Path | None, log: bool, ctx: DistContext
     model = GPT(m).to(device)
     optimizer = AdamW(
         split_decay_groups(model, cfg.optim.weight_decay, cfg.optim.lr),
-        lr=cfg.optim.lr, betas=cfg.optim.betas, eps=cfg.optim.eps,
+        lr=cfg.optim.lr, betas=cfg.optim.betas, eps=cfg.optim.eps, foreach=cfg.optim.foreach,
     )  # fmt: skip
-    scaler = LossScaler(enabled=info.needs_loss_scaling)
+    scaler = LossScaler(enabled=info.needs_loss_scaling, foreach=cfg.optim.foreach)
 
     step = 0
     ckpt_path = find_resume_checkpoint(run_dir)
