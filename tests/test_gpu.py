@@ -1,0 +1,84 @@
+"""GPU-only checks (run on Kaggle; skipped elsewhere): fp16 autocast and torch.compile are faithful.
+
+Speed optimizations must not change the math. These compare the optimized path against the plain
+eager path on the same weights and the same batch, with tolerances that fit fp16 rounding.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+import torch
+
+from tinygpt.config import load_config
+from tinygpt.model import GPT
+
+pytestmark = pytest.mark.gpu
+
+
+def _model_and_batch(seed: int = 0):
+    cfg = load_config("configs/base.yaml").model
+    cfg = replace(cfg, attn_impl="sdpa")
+    torch.manual_seed(seed)
+    model = GPT(cfg).cuda().train()
+    g = torch.Generator().manual_seed(seed)
+    x = torch.randint(0, cfg.vocab_size, (8, cfg.seq_len), generator=g).cuda()
+    y = torch.randint(0, cfg.vocab_size, (8, cfg.seq_len), generator=g).cuda()
+    return model, x, y
+
+
+def _loss_and_grad(fwd, model, x, y, dtype):
+    model.zero_grad(set_to_none=True)
+    with torch.autocast("cuda", dtype=dtype, enabled=dtype is not None):
+        _, loss = fwd(x, y)
+    loss.backward()
+    flat = torch.cat([p.grad.reshape(-1).float() for p in model.parameters()])
+    return loss.item(), flat
+
+
+def _cosine(a, b) -> float:
+    return torch.nn.functional.cosine_similarity(a, b, dim=0).item()
+
+
+def test_fp16_autocast_matches_fp32():
+    model, x, y = _model_and_batch()
+    l32, g32 = _loss_and_grad(model, model, x, y, None)
+    l16, g16 = _loss_and_grad(model, model, x, y, torch.float16)
+    assert abs(l16 - l32) / l32 < 5e-3
+    assert _cosine(g16, g32) > 0.999
+
+
+def test_torch_compile_matches_eager():
+    if torch.cuda.get_device_capability() < (7, 0):
+        pytest.skip("torch.compile needs compute capability >= 7.0")
+    model, x, y = _model_and_batch()
+    le, ge = _loss_and_grad(model, model, x, y, torch.float16)
+    compiled = torch.compile(model)
+    lc, gc = _loss_and_grad(compiled, model, x, y, torch.float16)
+    print(f"eager {le:.5f} compiled {lc:.5f} cosine {_cosine(ge, gc):.6f}")
+    assert abs(lc - le) / le < 5e-3
+    assert _cosine(ge, gc) > 0.999
+
+
+def test_compiled_training_step_reduces_loss():
+    if torch.cuda.get_device_capability() < (7, 0):
+        pytest.skip("torch.compile needs compute capability >= 7.0")
+    from tinygpt.optim import AdamW, LossScaler, split_decay_groups
+
+    model, x, y = _model_and_batch()
+    opt = AdamW(split_decay_groups(model, 0.1, 3e-3), lr=3e-3, betas=(0.9, 0.95), eps=1e-8)
+    scaler = LossScaler(enabled=True)
+    fwd = torch.compile(model)
+    losses = []
+    for _ in range(15):  # overfit one batch: the loss must fall, with no skipped steps
+        with torch.autocast("cuda", dtype=torch.float16):
+            _, loss = fwd(x, y)
+        scaler.scale_loss(loss).backward()
+        _, ok = scaler.unscale_and_clip(model.parameters(), 1.0)
+        if ok:
+            opt.step()
+        opt.zero_grad(set_to_none=True)
+        losses.append(loss.item())
+    assert losses[-1] < losses[0] - 1.0
+    assert scaler.skipped_steps == 0

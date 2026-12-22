@@ -14,10 +14,12 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from tinygpt.config import ModelConfig
 from tinygpt.model.attention import Attention
 from tinygpt.model.kv_cache import KVCache
+from tinygpt.model.loss import chunked_cross_entropy
 from tinygpt.model.mlp import SwiGLU
 from tinygpt.model.norm import RMSNorm
 from tinygpt.model.rope import RotaryEmbedding
@@ -88,6 +90,9 @@ class GPT(nn.Module):
         targets: (B, T) next-token ids → mean cross-entropy loss (computed in fp32).
         cache:   if given, ``idx`` holds only the NEW tokens; positions continue from cache.length.
         last_only: return logits of the final position only (cheap decoding).
+
+        With ``cfg.ce_chunk_tokens > 0`` and targets given, the loss is computed chunk by chunk and
+        the returned ``logits`` is None (the full logits are never built).
         """
         _, t = idx.shape
         start_pos = cache.length if cache is not None else 0
@@ -95,13 +100,23 @@ class GPT(nn.Module):
             raise ValueError(f"sequence length {start_pos + t} exceeds seq_len={self.cfg.seq_len}")
 
         x = self.tok_emb(idx)
+        recompute = self.cfg.checkpoint_blocks and self.training and cache is None
         for i, block in enumerate(self.blocks):
-            x = block(x, self.rope, cache, i, start_pos)
+            if recompute and torch.is_grad_enabled():
+                x = checkpoint(block, x, self.rope, None, i, 0, use_reentrant=False)
+            else:
+                x = block(x, self.rope, cache, i, start_pos)
         if cache is not None:
             cache.length = start_pos + t
         x = self.final_norm(x)
         if last_only:
             x = x[:, -1:]
+        if targets is not None and self.cfg.ce_chunk_tokens > 0 and not last_only:
+            z = self.cfg.z_loss if self.training else 0.0
+            loss = chunked_cross_entropy(
+                x, self.lm_head.weight, targets, self.cfg.ce_chunk_tokens, z
+            )
+            return None, loss
         logits = self.lm_head(x)
 
         loss = None

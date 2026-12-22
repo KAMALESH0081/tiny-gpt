@@ -36,6 +36,13 @@ class DeviceInfo:
         return self.precision == "fp16"
 
 
+def maybe_compile(model: torch.nn.Module, compile_flag: bool, mode: str, info: DeviceInfo):
+    """``torch.compile(model)`` when asked for and supported (Triton needs capability >= 7.0)."""
+    if not (compile_flag and info.supports_compile):
+        return model
+    return torch.compile(model, mode=None if mode == "default" else mode)
+
+
 def resolve_device(device: str = "auto", precision: str = "auto") -> DeviceInfo:
     """Turn config strings (``train.device`` / ``train.precision``) into a DeviceInfo."""
     if device == "auto":

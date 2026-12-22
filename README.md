@@ -18,8 +18,8 @@ Finding out honestly is the point.
 
 | Part | Phases | Status |
 |---|---|---|
-| A. Foundations | 0 Scaffold · 1 BPE tokenizer · 2 Data · 3 Baseline GPT · 4 Trainer | 🟨 Phases 0–3 ✅ |
-| B. Fast | 5 Performance pass (compile, DDP, fused ops) | ⬜ |
+| A. Foundations | 0 Scaffold · 1 BPE tokenizer · 2 Data · 3 Baseline GPT · 4 Trainer | ✅ Phases 0–4 |
+| B. Fast | 5 Performance pass (compile, DDP, fused ops) | 🟨 in progress: profiled, `torch.compile` 1.77×; 2-GPU training and chunked loss written, T4 measurements running |
 | C. Clever | 6 Muon / WSD / recipe ablations · 7 MLA / MoE / MTP · 8 Main run | ⬜ |
 | D. Post-training | 9 SFT + tool calls · 10 DPO + GRPO | ⬜ |
 | E. Ship | 11 Inference + agent + demo · 12 Write-up | ⬜ |
@@ -35,6 +35,30 @@ Full plan with checklists: [docs/ROADMAP.md](docs/ROADMAP.md)
 | Planned variants | MLA, DeepSeekMoE (shared + fine-grained experts, aux-loss-free), MTP |
 | Optimizers | own AdamW and Muon; warmup-cosine and WSD schedules |
 | Hardware | laptop CPU (tests) · GTX 1060 (dev) · Kaggle 2×T4 (training) |
+
+## Sample output
+What the pretrained base model writes. Prompt `Once upon a time`; the 18.9M-parameter model after one epoch of
+TinyStories (380M tokens, 2.3 hours on one Kaggle T4, validation **0.486 bits per byte**). Sampling: temperature 0.8,
+top-p 0.95, seed 6. Nothing was edited.
+
+> Once upon a time, there was a little girl named Lily. She loved playing with her toys and going on adventures. One day, she went to the park with her mommy. They saw a big slide and Lily wanted to go down it. She climbed up the ladder and sat on the slide. It was so much fun!
+>
+> Suddenly, a boy came up to Lily and said, "I want to slide too!" Lily was scared and said, "No, go away!" The boy didn't listen and he slid down the slide very fast. Lily got hurt and started crying.
+>
+> Her mommy came and asked what happened. Lily said, "The boy was mean to me. He didn't share his slide with me." Her mommy hugged her and said, "It's okay to have fun, but you should always be kind and share with others." Lily felt better and they all played together on the slide. They had a great time and Lily learned that it's always better to be kind and share with others.
+
+Honest caveats: this is 1 of 8 samples (seeds 0 to 7), picked because it reads well. Most are fluent and finish with a
+moral, but a model this small sometimes loses the thread (another sample has a boy who "never did get to play outside
+again" after finding a note about a door that was never mentioned). It is a base model: it continues a story and does
+not follow instructions (that comes with SFT in Phase 9).
+
+Try it yourself (the checkpoint is not stored in git; it is the output of the `base-tinystories` run, see
+[EXPERIMENTS](docs/EXPERIMENTS.md)):
+```bash
+python scripts/generate.py runs/base-tinystories/last.pt --tokenizer path/to/tok16k.json \
+    --prompt "Once upon a time" --max-new-tokens 300 --seed 6
+pip install -e ".[demo]" && python scripts/app.py runs/base-tinystories/last.pt   # Gradio page at 127.0.0.1:7860
+```
 
 ## Quickstart
 ```bash

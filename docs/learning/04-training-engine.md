@@ -25,3 +25,12 @@ pytest tests/test_training.py -v
 python scripts/train.py configs/debug_cpu.yaml data.data_dir=D:/tinygpt_data train.max_steps=20 model.vocab_size=16384
 ```
 Run the same command twice: the second run resumes. Look at `runs/<name>/metrics.csv`.
+
+## What the real runs showed (Kaggle T4, 2026-12-22)
+- **fp16 + our own loss scaler works:** 0 skipped steps over 5,800 steps; the scale grew to 2,097,152 and stayed there.
+- **Resume across sessions works:** attaching the previous kernel's output restored step 197 and continued to 400.
+- **Cold reads matter:** memory-mapped shards on the input mount gave 4-29k tok/s; copying to local /tmp first gave a steady 46k.
+- **First baseline:** one epoch of TinyStories (380M tokens, 2.34 h) reaches **0.486 bits per byte** (val loss 1.406). The curve
+  drops fast early (0.82 -> 0.62 in the first 1,000 steps), flattens in the stable phase, then falls again in the
+  WSD decay phase (0.519 @5000 -> 0.486 @5800). That last drop is the reason WSD ends with a short decay.
+- **Utilisation is low (~11% MFU, one of two GPUs):** this is the target of Phase 5. (An earlier version of this note said ~8%; that left out the attention FLOPs.)

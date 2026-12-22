@@ -10,5 +10,5 @@
   "enable_internet": "false",
   "dataset_sources": ["kamal2026/tinygpt-code", "kamal2026/tinygpt-tinystories"],
   "competition_sources": [],
-  "kernel_sources": []
+  "kernel_sources": ["kamal2026/tinygpt-train"]
 }

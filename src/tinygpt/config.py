@@ -51,6 +51,12 @@ class ModelConfig:
     init_std: float = 0.02
     attn_impl: Literal["manual", "sdpa"] = "sdpa"  # "manual" is the reference; sdpa = fast path
     z_loss: float = 0.0  # PaLM logit z-loss coefficient (1e-4 typical); keeps logsumexp near 0
+    # Compute the loss this many tokens at a time instead of building all (B*T, vocab) logits
+    # (0 = off). Saves GBs at micro-batch 16 for one extra matmul; then forward() returns no logits.
+    ce_chunk_tokens: int = 0
+    # Activation checkpointing (Chen et al., 2016): keep only each block's input and recompute its
+    # internals in backward: ~1/3 more compute, activation memory that no longer grows with depth.
+    checkpoint_blocks: bool = False
 
     def __post_init__(self) -> None:
         if self.ffn_dim is None:
@@ -62,6 +68,7 @@ class ModelConfig:
         )
         _check(self.head_dim % 2 == 0, "head_dim must be even (RoPE rotates dimension pairs)")
         _check(self.vocab_size > 0 and self.seq_len > 0, "vocab_size and seq_len must be > 0")
+        _check(self.ce_chunk_tokens >= 0, "model.ce_chunk_tokens must be >= 0")
 
     @property
     def head_dim(self) -> int:
@@ -124,6 +131,7 @@ class TrainConfig:
     device: str = "auto"  # auto | cpu | cuda | cuda:1 | mps
     precision: Literal["auto", "fp32", "fp16", "bf16"] = "auto"  # auto → best the GPU supports
     compile: bool = False  # torch.compile needs a GPU with compute capability ≥ 7.0 (not GTX 1060)
+    compile_mode: Literal["default", "max-autotune-no-cudagraphs", "reduce-overhead"] = "default"
     micro_batch_size: int = 16
     grad_accum_steps: int = 4
     max_steps: int = 5000

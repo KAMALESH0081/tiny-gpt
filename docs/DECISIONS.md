@@ -111,3 +111,59 @@ Short ADR-style entries: context, decision, why. Newest at the bottom. Status is
   T4's 65 TFLOPS fp16 peak, so there is a lot of headroom for the Phase 5 performance work.
 - Datasets mount at `/kaggle/input/datasets/<owner>/<slug>` (not `/kaggle/input/<slug>`), so the launcher
   searches recursively. Kernel API token is a new-style `KGAT_` token stored in `~/.kaggle/access_token`.
+- **Resume across sessions verified (2026-12-22):** attaching the previous kernel as `kernel_sources` mounts its
+  output under `/kaggle/input`; the launcher copied `runs/smoke` to `/kaggle/working`, the trainer logged
+  "resumed ... at step 197" and finished step 400 with 0 skipped steps. Copying shards to /tmp fixed the cold-read
+  slowness: a steady 46.6k tok/s (about 1.6x the earlier 29.5k) on one T4, roughly 8% of fp16 peak.
+- **Correction (Phase 5):** the "~5% / ~8% of peak" figures above used 113 MFLOPs/token (weights only) and
+  left out the attention term. With the PaLM formula (151 MFLOPs/token) the same 46.6k tok/s is **~11% MFU**.
+- Kaggle resume recipe: keep `kernel_sources` pointing at this kernel's own id; each push resumes from the last
+  completed version's output. Keep `max_steps` and the schedule unchanged between sessions.
+
+### D-011: Phase 5 starts from a profile, and the profile reorders the plan (Accepted, 2026-12-22)
+**Context.** The baseline trains at 47k tok/s (11% MFU) on one T4. The roadmap listed seven optimizations; before
+building any, `scripts/bench.py` timed each phase of the step and ran `torch.profiler` on a real T4.
+
+**Findings (docs/EXPERIMENTS.md, "Benchmarks (Phase 5)").**
+- The optimizer and gradient clipping are **under 1%** of the step. A foreach/fused AdamW cannot give more than
+  ~1%, so it is dropped from the critical path (kept only as a cheap cleanup if time allows).
+- The GPU is the bottleneck (CPU waits on a full launch queue), so hiding launch overhead (CUDA graphs) won't help.
+  Less GPU work will.
+- Matmuls are only ~20% of GPU time. The rest is memory-bound elementwise work: RMSNorm/RoPE/SwiGLU multiplies,
+  fp32<->fp16 casts, and the softmax over the (tokens x 16,384) logits. This is exactly what kernel fusion removes.
+- `torch.compile` gives **1.77x** (83k tok/s, 19.4% MFU) and halves memory (7.0 -> 3.7 GB) by fusing those ops.
+- SDPA is 2x faster and uses 40% less memory than our manual attention (the manual one stays as the test oracle).
+- Peak memory at micro-batch 16 is 7 GB for an 18.9M-parameter model, dominated by the logits for the loss.
+  A micro-batch of 32 does not fit eagerly.
+
+**Decision: order of work.**
+1. `torch.compile` on T4 (done by flag; verify numerically against eager, and measure compile time).
+2. Data parallel on 2 x T4 with our own gradient all-reduce, world-size invariant (same global batch, same trajectory).
+3. Chunked cross-entropy (memory, and the only path for the GTX 1060, which cannot compile).
+4. Activation checkpointing flag, shape hygiene checks; fused optimizer only as a cleanup.
+**Why:** each step is ordered by measured gain per unit of risk, and every step gets a test and a benchmark row.
+
+### D-012: Data parallelism with our own gradient all-reduce (Accepted, 2026-12-22)
+**Context.** Kaggle gives 2 x T4. The model is tiny (76 MB of fp32 gradients), so communication is cheap and the
+design question is correctness: the run must be reproducible and resumable no matter how many GPUs a session has.
+
+**Decision.**
+- Launch with `torch.distributed.run` (torchrun); `tinygpt.utils.dist` reads `RANK/WORLD_SIZE/LOCAL_RANK`. Without
+  torchrun everything is a no-op, so single-GPU and CPU runs are unchanged (the existing bit-exact resume test passes).
+- **`train.grad_accum_steps` means micro-batches per optimizer step across all GPUs.** With W GPUs each runs
+  `grad_accum_steps / W` of them (must divide evenly) and divides each loss by the global count. The **sum** of the
+  per-GPU gradients is then exactly the single-GPU gradient, and tokens/step does not change with W.
+- Rank r reads global batches r, r+W, r+2W, ... (`PrefetchLoader(stride=W)`). Together the ranks see the same
+  batches a single process would, so **a checkpoint resumes on any number of GPUs**.
+- One `all_reduce` per optimizer step over one flat gradient buffer, run **before** unscale/clip. Every rank then
+  computes the same norm and the same skip-or-step decision, and their loss scales stay equal with no extra sync.
+- Own all-reduce instead of `DistributedDataParallel`: ~15 lines, no hooks, and it makes accumulation and loss
+  scaling visible. Cost: no overlap of communication with backward. The benchmark reports the all-reduce share of
+  the step; if it is large, bucketed overlap becomes the next optimization.
+- Rank 0 alone logs and writes checkpoints; every rank evaluates (identical results, runs in parallel, no collective).
+  The `max_minutes` stop is agreed by an all-reduce(MAX) so no rank is left waiting in a collective.
+- Loss logging no longer syncs the host every micro-batch: the running loss stays on the GPU until a log step.
+
+**Verification (CPU, gloo, `tests/test_distributed.py`).** 2 processes match 1 process after 12 steps (max weight
+difference < 1e-4); resuming a 2-process checkpoint on 1 process matches the straight single-process run; a
+deliberately wrong data split fails the test (weights differ by 0.04). NCCL on 2 x T4 is measured in EXPERIMENTS.md.

@@ -2,7 +2,12 @@
 
 One optimizer step =
     for each of grad_accum_steps micro-batches: forward (autocast) → loss/accum → scaled backward
+    [data parallel: sum the gradients over all GPUs, one all-reduce]
     unscale + clip gradients (skip the step if fp16 overflowed) → LR schedule → AdamW step
+
+Data parallel (Phase 5, docs/DECISIONS.md D-012): launched with torchrun, each rank runs
+grad_accum_steps / world_size micro-batches of the SAME global batch, so the optimization is
+identical on 1 or N GPUs and a checkpoint resumes on any number of GPUs.
 
 Resume is exact: model, optimizer and scaler state come from the checkpoint, and the loader
 restarts at ``step * grad_accum_steps`` (batches are a pure function of (seed, index)).
@@ -28,7 +33,17 @@ from tinygpt.training.checkpoint import (
     save_checkpoint,
 )
 from tinygpt.training.logger import MetricsLogger
-from tinygpt.utils.device import resolve_device
+from tinygpt.utils.device import maybe_compile, resolve_device
+from tinygpt.utils.dist import (
+    DistContext,
+    all_reduce_grads,
+    all_reduce_sum,
+    any_rank,
+    broadcast_parameters,
+    init_distributed,
+    local_device,
+    shutdown_distributed,
+)
 from tinygpt.utils.repro import seed_everything
 
 
@@ -52,13 +67,31 @@ def evaluate(model, val: TokenShards, cfg: Config, device, amp_dtype) -> float:
 
 
 def train(cfg: Config, data_dir: str | Path | None = None, log: bool = True) -> dict:
-    """Run (or resume) training. Returns a summary dict (final step, losses, throughput)."""
+    """Run (or resume) training. Returns a summary dict (final step, losses, throughput).
+
+    Under torchrun every rank calls this; only rank 0 logs and writes checkpoints.
+    """
+    ctx = init_distributed(cfg.train.device)
+    try:
+        return _train(cfg, data_dir, log and ctx.is_main, ctx)
+    finally:
+        shutdown_distributed(ctx)
+
+
+def _train(cfg: Config, data_dir: str | Path | None, log: bool, ctx: DistContext) -> dict:
     t, m = cfg.train, cfg.model
+    if t.grad_accum_steps % ctx.world_size:
+        raise ValueError(
+            f"train.grad_accum_steps={t.grad_accum_steps} must be divisible by the number of "
+            f"processes ({ctx.world_size}): each rank runs an equal share of the micro-batches"
+        )
+    local_accum = t.grad_accum_steps // ctx.world_size
     seed_everything(t.seed)
-    info = resolve_device(t.device, t.precision)
+    info = resolve_device(local_device(ctx, t.device), t.precision)
     device = info.device
     run_dir = Path(t.out_dir) / t.run_name
-    save_config(cfg, run_dir / "config.yaml")
+    if ctx.is_main:
+        save_config(cfg, run_dir / "config.yaml")
 
     train_shards = TokenShards(data_dir or Path(cfg.data.data_dir) / cfg.data.dataset, "train")
     val_shards = TokenShards(train_shards.data_dir, "val")
@@ -86,24 +119,30 @@ def train(cfg: Config, data_dir: str | Path | None = None, log: bool = True) -> 
         step = ck["step"]
         if log:
             print(f"resumed from {ckpt_path} at step {step}")
+    if ctx.active:
+        broadcast_parameters(model)  # every rank starts from rank 0's weights
 
-    fwd = torch.compile(model) if (t.compile and info.supports_compile) else model
+    fwd = maybe_compile(model, t.compile, t.compile_mode, info)
     loader = PrefetchLoader(
         train_shards,
         t.micro_batch_size,
         m.seq_len,
         t.seed,
         device,
-        start_step=step * t.grad_accum_steps,
+        start_step=step * t.grad_accum_steps + ctx.rank,  # rank r takes batches r, r+W, r+2W, ...
+        stride=ctx.world_size,
     )
     logger = MetricsLogger(run_dir) if log else None
     tokens_per_step = cfg.tokens_per_step
     if log:
         n = model.num_parameters()
-        print(f"model {n / 1e6:.2f}M params | {info.name} | precision={info.precision} "
-              f"| {tokens_per_step:,} tokens/step | steps {step}->{t.max_steps}")  # fmt: skip
+        print(f"model {n / 1e6:.2f}M params | {info.name} x{ctx.world_size} "
+              f"| precision={info.precision} | {tokens_per_step:,} tokens/step "
+              f"| steps {step}->{t.max_steps}")  # fmt: skip
 
     def save(final: bool = False) -> None:
+        if not ctx.is_main:
+            return
         save_checkpoint(run_dir, {
             "model": model.state_dict(), "optimizer": optimizer.state_dict(),
             "scaler": scaler.state_dict(), "step": step, "config": asdict(cfg),
@@ -117,7 +156,7 @@ def train(cfg: Config, data_dir: str | Path | None = None, log: bool = True) -> 
     summary: dict = {"losses": [], "val": []}
     model.train()
     start_time, t_log, tok_log = time.perf_counter(), time.perf_counter(), 0
-    loss_acc, loss_n = 0.0, 0
+    loss_acc, loss_n = 0.0, 0  # loss_acc stays on the device: no host sync per micro-batch
     amp_dtype = info.amp_dtype
     stopped_early = False
 
@@ -127,16 +166,19 @@ def train(cfg: Config, data_dir: str | Path | None = None, log: bool = True) -> 
             for g in optimizer.param_groups:
                 g["lr"] = lr
 
-            for _ in range(t.grad_accum_steps):
+            for _ in range(local_accum):
                 x, y = next(loader)
-                ctx = (torch.autocast(device.type, dtype=amp_dtype)
-                       if amp_dtype else contextlib.nullcontext())  # fmt: skip
-                with ctx:
+                amp_ctx = (torch.autocast(device.type, dtype=amp_dtype)
+                           if amp_dtype else contextlib.nullcontext())  # fmt: skip
+                with amp_ctx:
                     _, loss = fwd(x, y)
+                # divide by the GLOBAL micro-batch count so that summing over ranks = the mean
                 (scaler.scale_loss(loss) / t.grad_accum_steps).backward()
-                loss_acc += loss.item() / t.grad_accum_steps
+                loss_acc = loss_acc + loss.detach() / t.grad_accum_steps
             loss_n += 1
 
+            if ctx.active:
+                all_reduce_grads(model.parameters())
             grad_norm, ok = scaler.unscale_and_clip(model.parameters(), cfg.optim.grad_clip)
             if ok:
                 optimizer.step()
@@ -147,7 +189,8 @@ def train(cfg: Config, data_dir: str | Path | None = None, log: bool = True) -> 
             if step % t.log_interval == 0 or step == t.max_steps:
                 sync()
                 now = time.perf_counter()
-                avg = loss_acc / max(loss_n, 1)
+                total = all_reduce_sum(loss_acc, device) if ctx.active else float(loss_acc)
+                avg = total / max(loss_n, 1)
                 row = dict(
                     step=step, tokens_seen=step * tokens_per_step, loss=avg, lr=lr,
                     grad_norm=grad_norm, tokens_per_sec=tok_log / (now - t_log),
@@ -173,16 +216,23 @@ def train(cfg: Config, data_dir: str | Path | None = None, log: bool = True) -> 
 
             if step % t.ckpt_interval == 0:
                 save()
-            if t.max_minutes and (time.perf_counter() - start_time) / 60 >= t.max_minutes:
-                stopped_early = True
-                break
+            if t.max_minutes:
+                over = (time.perf_counter() - start_time) / 60 >= t.max_minutes
+                if ctx.active:
+                    over = any_rank(over, device)  # all ranks must stop on the same step
+                if over:
+                    stopped_early = True
+                    break
     finally:
         loader.close()
 
     save(final=not stopped_early)
     if logger:
         logger.close()
-    summary.update(step=step, finished=not stopped_early, skipped_steps=scaler.skipped_steps)
+    summary.update(
+        step=step, finished=not stopped_early, skipped_steps=scaler.skipped_steps,
+        world_size=ctx.world_size,
+    )  # fmt: skip
     if log:
         print("time budget reached: checkpoint saved, re-run to resume." if stopped_early
               else "training complete.")  # fmt: skip

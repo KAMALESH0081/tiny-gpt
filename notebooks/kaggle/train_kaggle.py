@@ -17,14 +17,13 @@ import sys
 
 INPUT, WORK = "/kaggle/input", "/kaggle/working"
 OVERRIDES = [
-    "train.run_name=smoke",
+    "train.run_name=base-tinystories",
     "train.out_dir=/kaggle/working/runs",
-    "train.max_steps=400",
-    "train.max_minutes=20",
-    "train.eval_interval=100",
-    "train.ckpt_interval=100",
+    "train.max_steps=5800",  # 5800 x 65,536 = 380M tokens = one epoch
+    "train.max_minutes=170",  # graceful stop with a checkpoint; push again to resume
+    "train.eval_interval=250",
+    "train.ckpt_interval=250",
     "train.log_interval=10",
-    "optim.warmup_steps=40",
 ]
 
 

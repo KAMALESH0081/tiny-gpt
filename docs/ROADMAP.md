@@ -61,22 +61,22 @@ Status legend: ⬜ not started · 🟨 in progress · ✅ done
 - **Learn:** what each of RoPE/GQA/QK-Norm/SwiGLU fixes, and how big the KV cache is.
 - **Result:** default config is 18.88M parameters (matches the analytic estimate exactly); manual vs SDPA attention and cached vs full-recompute logits agree to ~1.6e-6 on the full-size model; GQA (6 query / 2 KV heads) cuts the KV cache from 12 to 4 KiB/token. 40 model tests.
 
-### Phase 4: Training engine v1 🟨
+### Phase 4: Training engine v1 ✅
 - [x] Hand-written **AdamW** (decoupled weight decay; no decay on norms/gains)
 - [x] LR schedules: warmup + cosine, **WSD** (warmup-stable-decay)
 - [x] Grad accumulation, grad clipping, fp16 autocast + loss scaling, logit z-loss option
 - [x] Checkpoint/resume: model, optimizer, scaler, RNG states, step, data position (resume is bit-exact)
 - [x] Logging: CSV + TensorBoard (loss, val loss, **bits-per-byte**, grad-norm, LR, tokens/s, MFU)
-- [x] Kaggle launcher script (private datasets → train → checkpoint; resume via attached kernel output, resume path not yet exercised on Kaggle)
-- [ ] First real run: baseline on TinyStories (~100M tokens)
+- [x] Kaggle launcher script (private datasets → train → checkpoint; resume via attached kernel output, resume verified on Kaggle)
+- [x] First real run: baseline on TinyStories (380M tokens, one epoch, 2.34 h on one T4)
 - **Learn:** loss scaling, why WSD lets you branch/resume cheaply, how to read a loss curve.
-- **Status:** engine, tests (17 new, bit-exact resume verified on CPU) done. Kaggle smoke run done (T4, fp16, loss 9.7 → 2.84 in 197 steps). Still open: the first real run (needs your go-ahead to spend quota) and a Kaggle resume test.
+- **Status:** engine, tests (17 new, bit-exact resume verified on CPU) done. Kaggle smoke run done (T4, fp16, loss 9.7 → 2.84 in 197 steps). Kaggle resume test done: attached the previous kernel output, resumed at step 197 and finished step 400 (val bpb 0.735, 46.6k tok/s after the /tmp data copy). First real run done: `base-tinystories`, 5,800 steps / 380.1M tokens in 8,436 s (45.3k tok/s, 0 skipped fp16 steps), **val bpb 0.486** (val loss 1.406), curve still falling at the end.
 
 ## Part B: Make it fast
 
-### Phase 5: Performance pass ⬜
+### Phase 5: Performance pass 🟨
 Every item is measured (tokens/s, memory, MFU) in a benchmark table, on the T4 and the 1060.
-- [ ] Profile with `torch.profiler`; find the real bottleneck before optimizing
+- [x] Profile with `torch.profiler`; find the real bottleneck before optimizing (D-011: optimizer <1% of the step; matmuls only ~20% of GPU time; `torch.compile` = 1.77x)
 - [ ] `torch.compile` (T4 only; Pascal is unsupported by Triton)
 - [ ] **DDP on Kaggle's 2×T4** with `torch.distributed` (own launcher, gradient sync via `no_sync` during accumulation)
 - [ ] Foreach/fused optimizer math (`torch._foreach_*`), fewer kernel launches
@@ -85,6 +85,7 @@ Every item is measured (tokens/s, memory, MFU) in a benchmark table, on the T4 a
 - [ ] Shape hygiene: dims multiples of 64, static shapes for compile, `set_to_none` grads
 - [ ] (Optional) Document-aware attention masking for packed sequences
 - **Learn:** compute-bound vs memory-bound, what MFU means on a T4 (65 TFLOPS fp16 peak).
+- **Status:** written and CPU-tested, T4 measurements still running: own data-parallel all-reduce (2 processes match 1 process; resumable on any GPU count, D-012), chunked cross-entropy, activation-checkpointing flag, `compile_mode`, GPU parity tests, `scripts/bench.py` (MFU, phase breakdown). Unticked boxes above stay unticked until measured on the T4.
 
 ## Part C: Make it clever (ablations)
 

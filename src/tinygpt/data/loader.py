@@ -97,8 +97,12 @@ class PrefetchLoader:
         device: str | torch.device = "cpu",
         start_step: int = 0,
         depth: int = 3,
+        stride: int = 1,
     ) -> None:
+        """``stride`` > 1 is for data parallelism: rank r of W ranks starts at index ``r`` and takes
+        every W-th batch, so together the ranks see exactly the batches one process would."""
         self.shards, self.batch_size, self.seq_len, self.seed = shards, batch_size, seq_len, seed
+        self.stride = stride
         self.device = torch.device(device)
         self.step = start_step
         self._pin = self.device.type == "cuda"
@@ -118,14 +122,14 @@ class PrefetchLoader:
                     break
                 except queue.Full:
                     continue
-            step += 1
+            step += self.stride
 
     def __iter__(self) -> PrefetchLoader:
         return self
 
     def __next__(self) -> tuple[torch.Tensor, torch.Tensor]:
         x, y = self._q.get()
-        self.step += 1
+        self.step += self.stride
         return x.to(self.device, non_blocking=True), y.to(self.device, non_blocking=True)
 
     def close(self) -> None:
