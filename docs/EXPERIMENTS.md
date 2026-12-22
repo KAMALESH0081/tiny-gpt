@@ -10,7 +10,7 @@ Also report val loss (nats/token), tokens/s, peak memory, and wall-clock.
 
 | Date | Run | Config / diff | Hardware | Tokens | Val bpb | Val loss | Tok/s | Notes |
 |---|---|---|---|---|---|---|---|---|
-| | | | | | | | | |
+| 2026-12-22 | tokenizer-16k | BPE, 16,384 vocab, 100 MB TinyStories | laptop i3-N305 | n/a | n/a | n/a | n/a | train 26 s; 4.19 bytes/token on 19 MB held-out; encode 2.9 MB/s/process; round-trip exact |
 
 ## Benchmarks (Phase 5)
 

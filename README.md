@@ -18,7 +18,7 @@ Finding out honestly is the point.
 
 | Part | Phases | Status |
 |---|---|---|
-| A. Foundations | 0 Scaffold · 1 BPE tokenizer · 2 Data · 3 Baseline GPT · 4 Trainer | 🟨 Phase 0 ✅ |
+| A. Foundations | 0 Scaffold · 1 BPE tokenizer · 2 Data · 3 Baseline GPT · 4 Trainer | 🟨 Phases 0–1 ✅ |
 | B. Fast | 5 Performance pass (compile, DDP, fused ops) | ⬜ |
 | C. Clever | 6 Muon / WSD / recipe ablations · 7 MLA / MoE / MTP · 8 Main run | ⬜ |
 | D. Post-training | 9 SFT + tool calls · 10 DPO + GRPO | ⬜ |

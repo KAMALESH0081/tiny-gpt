@@ -10,7 +10,7 @@ Plan and progress: `docs/ROADMAP.md` (source of truth). Design rationale: `docs/
 - **Allowed:** torch tensors/autograd, `nn.Module`/`nn.Parameter`, basic ops (matmul, softmax, ...),
   `torch.compile`, `torch.autocast`/AMP, CUDA via PyTorch, NumPy, PyYAML, datasets *as raw data*.
   `F.scaled_dot_product_attention` only as an optional fast path, checked against our own attention in tests.
-  (Proposed clarifications in DECISIONS.md D-005: `torch.distributed`, `GradScaler`, HF download-only, profiler/TensorBoard.)
+  Approved in DECISIONS.md D-005: `torch.distributed`, `GradScaler`, HF libraries to download raw files only, `torch.profiler`/TensorBoard.
 - **Not allowed:** `nn.Transformer`, `nn.MultiheadAttention`, HuggingFace transformers/tokenizers/trl/peft,
   sentencepiece/tiktoken, `torch.optim` optimizers, flash-attn packages, any pretrained weights.
 - **Write ourselves:** BPE, layers, training loop, AdamW/Muon, LR schedules, init, losses, sampling, KV cache,

@@ -27,17 +27,19 @@ Status legend: ⬜ not started · 🟨 in progress · ✅ done
 - [x] Docs: README, CLAUDE.md, ROADMAP, ARCHITECTURE, DECISIONS, EXPERIMENTS, SETUP
 - **Learn:** why typed configs + strict keys prevent silent experiment bugs.
 
-### Phase 1: Byte-level BPE tokenizer ⬜
-- [ ] GPT-4-style regex pre-tokenization (split digits, punctuation, whitespace)
-- [ ] Byte-level BPE training with **incremental pair-count updates** (only re-count pairs
+### Phase 1: Byte-level BPE tokenizer ✅
+- [x] GPT-4-style regex pre-tokenization (split digits, punctuation, whitespace)
+- [x] Byte-level BPE training with **incremental pair-count updates** (only re-count pairs
       touched by a merge) over *unique* pre-token chunks with counts. This is the core speed trick:
       roughly O(merges × affected words) instead of O(merges × corpus).
-- [ ] Encoder with merge-rank lookup + per-chunk LRU cache; batch encode with `multiprocessing`
-- [ ] Special tokens: `<|bos|> <|eos|> <|pad|> <|user|> <|assistant|> <|system|> <|tool_call|> <|tool_result|> <|end|>`
-- [ ] Vocab padded to a multiple of 64; save/load as JSON
-- [ ] Tests: exact round-trip on random unicode/bytes, special tokens never split, merges deterministic
+- [x] Encoder with merge-rank lookup + per-chunk cache; batch encode with `multiprocessing`
+- [x] Special tokens: `<|bos|> <|eos|> <|pad|> <|user|> <|assistant|> <|system|> <|tool_call|> <|tool_result|> <|end|>`
+- [x] Vocab padded to a multiple of 64; save/load as JSON
+- [x] Tests: exact round-trip on random unicode/bytes, special tokens never split, merges deterministic
 - **Optimization metric:** train time on 100 MB, encode throughput (MB/s) vs naive version.
 - **Learn:** why byte-level (no `<unk>`), why regex pre-split, compression ratio (bytes/token).
+
+- **Result:** 16,384-vocab tokenizer trained on 100 MB of TinyStories in 26 s; 4.19 bytes/token on held-out text; ~2.9 MB/s encode per process. See EXPERIMENTS.md.
 
 ### Phase 2: Data pipeline ⬜
 - [ ] Download TinyStories + FineWeb-Edu sample (raw files only)
