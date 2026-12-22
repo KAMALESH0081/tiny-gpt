@@ -61,15 +61,16 @@ Status legend: ⬜ not started · 🟨 in progress · ✅ done
 - **Learn:** what each of RoPE/GQA/QK-Norm/SwiGLU fixes, and how big the KV cache is.
 - **Result:** default config is 18.88M parameters (matches the analytic estimate exactly); manual vs SDPA attention and cached vs full-recompute logits agree to ~1.6e-6 on the full-size model; GQA (6 query / 2 KV heads) cuts the KV cache from 12 to 4 KiB/token. 40 model tests.
 
-### Phase 4: Training engine v1 ⬜
-- [ ] Hand-written **AdamW** (decoupled weight decay; no decay on norms/gains)
-- [ ] LR schedules: warmup + cosine, **WSD** (warmup-stable-decay)
-- [ ] Grad accumulation, grad clipping, fp16 autocast + loss scaling, logit z-loss option
-- [ ] Checkpoint/resume: model, optimizer, scaler, RNG states, step, data position (resume is bit-exact)
-- [ ] Logging: CSV + TensorBoard (loss, val loss, **bits-per-byte**, grad-norm, LR, tokens/s, MFU)
-- [ ] Kaggle launcher notebook (clone → install → resume from last checkpoint)
+### Phase 4: Training engine v1 🟨
+- [x] Hand-written **AdamW** (decoupled weight decay; no decay on norms/gains)
+- [x] LR schedules: warmup + cosine, **WSD** (warmup-stable-decay)
+- [x] Grad accumulation, grad clipping, fp16 autocast + loss scaling, logit z-loss option
+- [x] Checkpoint/resume: model, optimizer, scaler, RNG states, step, data position (resume is bit-exact)
+- [x] Logging: CSV + TensorBoard (loss, val loss, **bits-per-byte**, grad-norm, LR, tokens/s, MFU)
+- [x] Kaggle launcher script (private datasets → train → checkpoint; resume via attached kernel output, resume path not yet exercised on Kaggle)
 - [ ] First real run: baseline on TinyStories (~100M tokens)
 - **Learn:** loss scaling, why WSD lets you branch/resume cheaply, how to read a loss curve.
+- **Status:** engine, tests (17 new, bit-exact resume verified on CPU) done. Kaggle smoke run done (T4, fp16, loss 9.7 → 2.84 in 197 steps). Still open: the first real run (needs your go-ahead to spend quota) and a Kaggle resume test.
 
 ## Part B: Make it fast
 

@@ -16,6 +16,7 @@ model:
   norm_eps: 1.0e-6
   init_std: 0.02
   attn_impl: sdpa
+  z_loss: 0.0
 
 data:
   dataset: tinystories
@@ -48,3 +49,4 @@ train:
   eval_interval: 250
   eval_steps: 20
   ckpt_interval: 500
+  max_minutes: 0.0

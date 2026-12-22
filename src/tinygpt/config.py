@@ -50,6 +50,7 @@ class ModelConfig:
     norm_eps: float = 1e-6
     init_std: float = 0.02
     attn_impl: Literal["manual", "sdpa"] = "sdpa"  # "manual" is the reference; sdpa = fast path
+    z_loss: float = 0.0  # PaLM logit z-loss coefficient (1e-4 typical); keeps logsumexp near 0
 
     def __post_init__(self) -> None:
         if self.ffn_dim is None:
@@ -130,6 +131,7 @@ class TrainConfig:
     eval_interval: int = 250
     eval_steps: int = 20
     ckpt_interval: int = 500
+    max_minutes: float = 0.0  # stop gracefully (with a checkpoint) after N minutes; 0 = no limit
 
     def __post_init__(self) -> None:
         _check(self.micro_batch_size > 0, "train.micro_batch_size must be > 0")

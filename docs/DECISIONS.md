@@ -80,3 +80,34 @@ Short ADR-style entries: context, decision, why. Newest at the bottom. Status is
 - **Test pitfall:** with tied embeddings, targets equal to inputs score *below* ln(V) at init because the
   output layer favours "repeat the input token". Initial-loss tests must use independent targets.
 - **Deferred:** logit z-loss and chunked cross-entropy (Phases 4-5), MLA / MoE / MTP (Phase 7).
+
+### D-009: Training engine design (Accepted, 2026-12-22)
+- **AdamW** is our own (reference loop); `torch.optim.AdamW` is used only as a test oracle (agreement ~1e-6).
+  beta2 = 0.95, decoupled weight decay on matrices only. Optimizer state is cloned on load (a first
+  version aliased tensors between optimizers, caught by a test).
+- **Loss scaling is our own** (`LossScaler`, rather than `torch.amp.GradScaler`): D-005.2 allows the
+  built-in, but it was ~60 lines and removes duck-typing risk with a custom optimizer. It fuses unscale +
+  global-norm clip, skips the step on inf/nan, halves the scale on overflow and doubles it after
+  `growth_interval` good steps. Disabled (scale 1) for fp32/bf16.
+- **Schedules** are pure functions of step (`lr_at`): warmup+cosine and WSD (linear decay over the last
+  `decay_frac`). WSD's plateau does not depend on `max_steps`, which is why it suits resumable runs.
+- **Resume** is exact: atomic checkpoint writes (tmp + `os.replace`), a `last_prev.pt` fallback, and a
+  loader that restarts at `step * grad_accum_steps` because batches are a function of (seed, index).
+  A test checks 20 straight steps == 10 + resume + 10, bit for bit (needs a step-independent schedule).
+- **Time budget:** `train.max_minutes` stops gracefully with a checkpoint so a free session never loses work.
+- **z-loss** (`model.z_loss`, PaLM) is applied in training mode only; eval always reports pure cross-entropy.
+- **Metric:** val bits-per-byte = val_loss / ln 2 / bytes_per_token (from the shard metadata, which counts
+  the appended <|eos|> tokens, so it is very slightly optimistic; consistent across our runs).
+- **Not yet verified on real hardware:** fp16 autocast + loss scaling on a GPU. The Kaggle smoke run does that.
+- **Kaggle packaging:** two private datasets (code+tokenizer, shards) + a script kernel with internet off;
+  the code is put on `sys.path` instead of pip-installed, so no network is needed.
+
+### D-010: Kaggle smoke-test findings (Accepted, 2026-12-22)
+- fp16 autocast + our loss scaler trained the 18.9M model on a T4 with **0 skipped steps** and a healthy
+  loss curve, so the fp16 path and QK-Norm are fine on Turing hardware. Not yet checked: Pascal (GTX 1060).
+- Throughput rose from 4.4k to 29.5k tokens/s over the run. Cause (likely): cold reads of memory-mapped shards
+  from the read-only input mount. Mitigation in the launcher: copy shards to /tmp first. Re-measure next run.
+- Only 1 of the 2 T4s is used (DDP is Phase 5). 29.5k tok/s x ~113 MFLOPs/token is ~3.3 TFLOPS, about 5% of the
+  T4's 65 TFLOPS fp16 peak, so there is a lot of headroom for the Phase 5 performance work.
+- Datasets mount at `/kaggle/input/datasets/<owner>/<slug>` (not `/kaggle/input/<slug>`), so the launcher
+  searches recursively. Kernel API token is a new-style `KGAT_` token stored in `~/.kaggle/access_token`.

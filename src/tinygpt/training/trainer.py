@@ -1,0 +1,189 @@
+"""The pretraining loop (Phase 4): readable, resumable, config-driven.
+
+One optimizer step =
+    for each of grad_accum_steps micro-batches: forward (autocast) → loss/accum → scaled backward
+    unscale + clip gradients (skip the step if fp16 overflowed) → LR schedule → AdamW step
+
+Resume is exact: model, optimizer and scaler state come from the checkpoint, and the loader
+restarts at ``step * grad_accum_steps`` (batches are a pure function of (seed, index)).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import math
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+import torch
+
+from tinygpt.config import Config, save_config
+from tinygpt.data.loader import PrefetchLoader, TokenShards
+from tinygpt.model import GPT
+from tinygpt.optim import AdamW, LossScaler, lr_at, split_decay_groups
+from tinygpt.training.checkpoint import (
+    find_resume_checkpoint,
+    load_checkpoint,
+    save_checkpoint,
+)
+from tinygpt.training.logger import MetricsLogger
+from tinygpt.utils.device import resolve_device
+from tinygpt.utils.repro import seed_everything
+
+
+@torch.no_grad()
+def evaluate(model, val: TokenShards, cfg: Config, device, amp_dtype) -> float:
+    """Mean cross-entropy (nats/token) over a fixed set of validation windows."""
+    model.eval()
+    total, n = 0.0, 0
+    batches = val.eval_batches(cfg.train.micro_batch_size, cfg.model.seq_len, cfg.train.eval_steps)
+    for x, y in batches:
+        x, y = x.to(device), y.to(device)
+        ctx = (
+            torch.autocast(device.type, dtype=amp_dtype) if amp_dtype else contextlib.nullcontext()
+        )
+        with ctx:
+            _, loss = model(x, y)
+        total += loss.item()
+        n += 1
+    model.train()
+    return total / max(n, 1)
+
+
+def train(cfg: Config, data_dir: str | Path | None = None, log: bool = True) -> dict:
+    """Run (or resume) training. Returns a summary dict (final step, losses, throughput)."""
+    t, m = cfg.train, cfg.model
+    seed_everything(t.seed)
+    info = resolve_device(t.device, t.precision)
+    device = info.device
+    run_dir = Path(t.out_dir) / t.run_name
+    save_config(cfg, run_dir / "config.yaml")
+
+    train_shards = TokenShards(data_dir or Path(cfg.data.data_dir) / cfg.data.dataset, "train")
+    val_shards = TokenShards(train_shards.data_dir, "val")
+    if train_shards.meta["vocab_size"] != m.vocab_size:
+        raise ValueError(
+            f"data was tokenized with vocab_size={train_shards.meta['vocab_size']} "
+            f"but model.vocab_size={m.vocab_size}"
+        )
+    bytes_per_token = train_shards.meta["bytes_per_token"]
+
+    model = GPT(m).to(device)
+    optimizer = AdamW(
+        split_decay_groups(model, cfg.optim.weight_decay, cfg.optim.lr),
+        lr=cfg.optim.lr, betas=cfg.optim.betas, eps=cfg.optim.eps,
+    )  # fmt: skip
+    scaler = LossScaler(enabled=info.needs_loss_scaling)
+
+    step = 0
+    ckpt_path = find_resume_checkpoint(run_dir)
+    if ckpt_path is not None:
+        ck = load_checkpoint(ckpt_path, map_location=device)
+        model.load_state_dict(ck["model"])
+        optimizer.load_state_dict(ck["optimizer"])
+        scaler.load_state_dict(ck["scaler"])
+        step = ck["step"]
+        if log:
+            print(f"resumed from {ckpt_path} at step {step}")
+
+    fwd = torch.compile(model) if (t.compile and info.supports_compile) else model
+    loader = PrefetchLoader(
+        train_shards,
+        t.micro_batch_size,
+        m.seq_len,
+        t.seed,
+        device,
+        start_step=step * t.grad_accum_steps,
+    )
+    logger = MetricsLogger(run_dir) if log else None
+    tokens_per_step = cfg.tokens_per_step
+    if log:
+        n = model.num_parameters()
+        print(f"model {n / 1e6:.2f}M params | {info.name} | precision={info.precision} "
+              f"| {tokens_per_step:,} tokens/step | steps {step}->{t.max_steps}")  # fmt: skip
+
+    def save(final: bool = False) -> None:
+        save_checkpoint(run_dir, {
+            "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+            "scaler": scaler.state_dict(), "step": step, "config": asdict(cfg),
+            "final": final,
+        })  # fmt: skip
+
+    def sync() -> None:
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+
+    summary: dict = {"losses": [], "val": []}
+    model.train()
+    start_time, t_log, tok_log = time.perf_counter(), time.perf_counter(), 0
+    loss_acc, loss_n = 0.0, 0
+    amp_dtype = info.amp_dtype
+    stopped_early = False
+
+    try:
+        while step < t.max_steps:
+            lr = lr_at(step, cfg.optim, t.max_steps)
+            for g in optimizer.param_groups:
+                g["lr"] = lr
+
+            for _ in range(t.grad_accum_steps):
+                x, y = next(loader)
+                ctx = (torch.autocast(device.type, dtype=amp_dtype)
+                       if amp_dtype else contextlib.nullcontext())  # fmt: skip
+                with ctx:
+                    _, loss = fwd(x, y)
+                (scaler.scale_loss(loss) / t.grad_accum_steps).backward()
+                loss_acc += loss.item() / t.grad_accum_steps
+            loss_n += 1
+
+            grad_norm, ok = scaler.unscale_and_clip(model.parameters(), cfg.optim.grad_clip)
+            if ok:
+                optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            step += 1
+            tok_log += tokens_per_step
+
+            if step % t.log_interval == 0 or step == t.max_steps:
+                sync()
+                now = time.perf_counter()
+                avg = loss_acc / max(loss_n, 1)
+                row = dict(
+                    step=step, tokens_seen=step * tokens_per_step, loss=avg, lr=lr,
+                    grad_norm=grad_norm, tokens_per_sec=tok_log / (now - t_log),
+                    loss_scale=scaler.scale, skipped=scaler.skipped_steps,
+                    elapsed_s=now - start_time,
+                )  # fmt: skip
+                summary["losses"].append((step, avg))
+                summary["tokens_per_sec"] = row["tokens_per_sec"]
+                if log:
+                    logger.log(**row)
+                    print(f"step {step:6d} | loss {avg:.4f} | lr {lr:.2e} | gnorm {grad_norm:.2f} "
+                          f"| {row['tokens_per_sec']:,.0f} tok/s")  # fmt: skip
+                loss_acc, loss_n, t_log, tok_log = 0.0, 0, now, 0
+
+            if step % t.eval_interval == 0 or step == t.max_steps:
+                vl = evaluate(model, val_shards, cfg, device, amp_dtype)
+                bpb = vl / math.log(2) / bytes_per_token  # nats/token → bits/byte
+                summary["val"].append((step, vl, bpb))
+                if log:
+                    logger.log(step=step, tokens_seen=step * tokens_per_step, val_loss=vl,
+                               val_bpb=bpb, elapsed_s=time.perf_counter() - start_time)  # fmt: skip
+                    print(f"  >> val loss {vl:.4f} | val bpb {bpb:.4f}")
+
+            if step % t.ckpt_interval == 0:
+                save()
+            if t.max_minutes and (time.perf_counter() - start_time) / 60 >= t.max_minutes:
+                stopped_early = True
+                break
+    finally:
+        loader.close()
+
+    save(final=not stopped_early)
+    if logger:
+        logger.close()
+    summary.update(step=step, finished=not stopped_early, skipped_steps=scaler.skipped_steps)
+    if log:
+        print("time budget reached: checkpoint saved, re-run to resume." if stopped_early
+              else "training complete.")  # fmt: skip
+    return summary

@@ -106,5 +106,10 @@ class GPT(nn.Module):
 
         loss = None
         if targets is not None:
-            loss = F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), targets.reshape(-1))
+            flat = logits.float().reshape(-1, logits.size(-1))
+            loss = F.cross_entropy(flat, targets.reshape(-1))
+            if self.training and self.cfg.z_loss > 0:
+                # z-loss (PaLM, Chowdhery et al. 2022): penalize log(Z)² where Z = Σ exp(logit).
+                # Stops logits drifting to huge values (a classic fp16 / late-training instability).
+                loss = loss + self.cfg.z_loss * torch.logsumexp(flat, dim=-1).pow(2).mean()
         return logits, loss
