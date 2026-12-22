@@ -41,23 +41,25 @@ Status legend: ⬜ not started · 🟨 in progress · ✅ done
 
 - **Result:** 16,384-vocab tokenizer trained on 100 MB of TinyStories in 26 s; 4.19 bytes/token on held-out text; ~2.9 MB/s encode per process. See EXPERIMENTS.md.
 
-### Phase 2: Data pipeline ⬜
-- [ ] Download TinyStories + FineWeb-Edu sample (raw files only)
-- [ ] Clean: unicode normalization, length/quality filters, **exact dedup** (hash) and
+### Phase 2: Data pipeline ✅
+- [x] Download TinyStories (resumable HTTP fetch). FineWeb-Edu is fetched in Phase 8; the parquet reader is ready
+- [x] Clean: unicode normalization, length/quality filters, **exact dedup** (hash) and
       **near-dedup** (MinHash-LSH, own implementation)
-- [ ] Parallel tokenization → `uint16` shards + `<|eos|>` between documents; train/val split
-- [ ] Loader: `np.memmap` random windows, pinned memory, `non_blocking` H2D copies, background prefetch
-- [ ] Tests: shard round-trip, no train/val overlap, loader determinism with seed
+- [x] Parallel tokenization → `uint16` shards + `<|eos|>` between documents; train/val split
+- [x] Loader: `np.memmap` random windows, pinned memory, `non_blocking` H2D copies, background prefetch
+- [x] Tests: shard round-trip, no train/val overlap, loader determinism with seed
 - **Learn:** why memmap (zero-copy, OS page cache), why uint16 (vocab < 65,536 → half the disk/RAM of int32).
+- **Result:** full TinyStories (1.6 GB text, 2.12M docs) → 380.1M train + 1.9M val tokens in 4 shards (245 s, 6 workers); 320k exact duplicates (15%) removed; loader 3.3M tokens/s. See EXPERIMENTS.md.
 
-### Phase 3: Baseline dense GPT (reference) ⬜
-- [ ] RMSNorm (pre-norm), RoPE, SwiGLU, GQA, QK-Norm, no biases, tied embeddings
-- [ ] Attention: hand-written reference **and** `F.scaled_dot_product_attention` fast path
-- [ ] Init: std 0.02, residual output projections scaled by 1/√(2·n_layer) (GPT-2)
-- [ ] KV cache + sampling (temperature, top-k, top-p, min-p)
-- [ ] Tests: shapes; causality (changing token t never changes logits < t); manual == SDPA;
+### Phase 3: Baseline dense GPT (reference) ✅
+- [x] RMSNorm (pre-norm), RoPE, SwiGLU, GQA, QK-Norm, no biases, tied embeddings
+- [x] Attention: hand-written reference **and** `F.scaled_dot_product_attention` fast path
+- [x] Init: std 0.02, residual output projections scaled by 1/√(2·n_layer) (GPT-2)
+- [x] KV cache + sampling (temperature, top-k, top-p, min-p)
+- [x] Tests: shapes; causality (changing token t never changes logits < t); manual == SDPA;
       KV-cache output == full recompute; overfit one batch to ~0 loss; param count == config estimate
 - **Learn:** what each of RoPE/GQA/QK-Norm/SwiGLU fixes, and how big the KV cache is.
+- **Result:** default config is 18.88M parameters (matches the analytic estimate exactly); manual vs SDPA attention and cached vs full-recompute logits agree to ~1.6e-6 on the full-size model; GQA (6 query / 2 KV heads) cuts the KV cache from 12 to 4 KiB/token. 40 model tests.
 
 ### Phase 4: Training engine v1 ⬜
 - [ ] Hand-written **AdamW** (decoupled weight decay; no decay on norms/gains)

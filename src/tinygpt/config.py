@@ -66,6 +66,10 @@ class ModelConfig:
     def head_dim(self) -> int:
         return self.d_model // self.n_head
 
+    def kv_cache_bytes_per_token(self, bytes_per_elem: int = 2) -> int:
+        """KV-cache memory per token: 2 (k and v) * layers * kv heads * head_dim * dtype size."""
+        return 2 * self.n_layer * self.n_kv_head * self.head_dim * bytes_per_elem
+
     def num_params_estimate(self) -> int:
         """Analytic parameter count of the dense baseline (verified against the real model
         in Phase 3 tests). Handy for sizing a config before writing any model code."""
