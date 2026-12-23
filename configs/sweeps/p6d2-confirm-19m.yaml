@@ -1,0 +1,30 @@
+# Phase 6, stage D2: does the recipe hold on the 19M model, at twice the token budget of the sweeps?
+#
+# The sweeps ran on a 3.7M proxy (and at widths 256 / 384 for the learning-rate transfer) with 50M tokens. Here the
+# full 18.9M-parameter model (width 384, 8 layers) trains on 100M tokens, the budget the sweeps never reached:
+#   muon-*       Muon, spectral scale, lr 0.007 (the width-independent optimum of stages B and C, NOT re-tuned
+#                at this width), fp16 Newton-Schulz, embedding/norm lr 2e-3; two seeds for a noise estimate
+#   adamw-s1337  AdamW at its best learning rate for this width (2e-3, stage A) on the same 100M tokens
+#   adamw-t111   AdamW given the SAME WALL-CLOCK TIME as Muon instead of the same tokens: Muon runs at about 0.9x
+#                AdamW's tokens per second, so AdamW gets 111M tokens (3,400 steps) in the time Muon needs for 100M
+# Everything else is the stage A-C setup: 32,768 tokens per step, warmup 92 steps (3M tokens), WSD with a 20% linear
+# decay, the whole validation set. The two optimizers run at the same time on the two GPUs (and so on the same kind
+# of machine), which gives a clean tokens-per-second ratio that the separate kernels of stages A and B could not.
+# About 45 minutes on 2 x T4.
+#
+# Read it: python scripts/sweep_report.py <dir>/p6d2-confirm --sort
+name: p6d2-confirm
+base: configs/proxy.yaml
+common:
+  - model.d_model=384
+  - model.n_head=6
+  - model.n_kv_head=2
+  - optim.lr=0.002
+  - train.max_steps=3052        # 100M tokens
+  - train.eval_interval=610
+  - optim.warmup_steps=92
+runs:
+  - {name: muon-s1337, set: [optim.name=muon, optim.foreach=true, optim.muon_lr=0.007, optim.muon_ns_dtype=fp16, train.seed=1337]}
+  - {name: adamw-t111, set: [optim.name=adamw, train.max_steps=3400, train.eval_interval=680, train.seed=1337]}
+  - {name: adamw-s1337, set: [optim.name=adamw, train.seed=1337]}
+  - {name: muon-s1338, set: [optim.name=muon, optim.foreach=true, optim.muon_lr=0.007, optim.muon_ns_dtype=fp16, train.seed=1338]}

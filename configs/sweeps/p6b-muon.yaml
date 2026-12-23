@@ -1,0 +1,54 @@
+# Phase 6, stage B: Muon (hybrid: Muon on the block matrices, AdamW on the embedding and norm gains).
+#
+# Stage A (docs/EXPERIMENTS.md) gave the AdamW baselines and the noise floor: seed-to-seed sigma 0.003 bpb at
+# 50M tokens, and a best AdamW rate that FALLS with width (about 1e-2 at width 128 against 2.3e-3 at 256 and 384).
+# This stage asks the same questions of Muon:
+#   1. Best Muon learning rate at width 128 (6 points, factor 2), and how much better than AdamW?
+#   2. Does that rate transfer to widths 256 and 384? (the spectral scale is meant to make it so)
+#   3. Which scale rule transfers better, `spectral` or `rms`? (rms at widths 128 and 256)
+#   4. The AdamW part has its own learning rate: is its best value the AdamW one?
+# The embedding / norm learning rate (optim.lr) is stage A's best AdamW rate at each width (8e-3, 2e-3, 2e-3).
+# Same budget as stage A (50M tokens, batch 32,768, warmup 3M, WSD 20% linear) so the numbers compare directly.
+# Long runs first so the two GPUs finish together. About 90 minutes on 2 x T4.
+#
+# Read it: python scripts/sweep_report.py <dir>/p6b-muon --where optim.muon_scale=spectral --where optim.lr=0.008 \
+#              --rows optim.muon_lr --cols model.d_model --optimum optim.muon_lr --by model.d_model
+name: p6b-muon
+base: configs/proxy.yaml
+common:
+  - optim.name=muon
+  - optim.foreach=true
+tokens: 50e6          # 1,526 steps
+warmup_tokens: 3e6    # 92 steps
+evals: 5
+runs:
+  # the width-transfer test: the same Muon learning rates at every width (spectral scale)
+  - {name: d384-mlr0.01, set: [model.d_model=384, model.n_head=6, model.n_kv_head=2, optim.lr=0.002, optim.muon_lr=0.01]}
+  - {name: d384-mlr0.02, set: [model.d_model=384, model.n_head=6, model.n_kv_head=2, optim.lr=0.002, optim.muon_lr=0.02]}
+  - {name: d384-mlr0.04, set: [model.d_model=384, model.n_head=6, model.n_kv_head=2, optim.lr=0.002, optim.muon_lr=0.04]}
+  - {name: d384-mlr0.08, set: [model.d_model=384, model.n_head=6, model.n_kv_head=2, optim.lr=0.002, optim.muon_lr=0.08]}
+  - {name: d384-mlr0.16, set: [model.d_model=384, model.n_head=6, model.n_kv_head=2, optim.lr=0.002, optim.muon_lr=0.16]}
+  - {name: d256-mlr0.01, set: [model.d_model=256, model.n_head=4, model.n_kv_head=2, optim.lr=0.002, optim.muon_lr=0.01]}
+  - {name: d256-mlr0.02, set: [model.d_model=256, model.n_head=4, model.n_kv_head=2, optim.lr=0.002, optim.muon_lr=0.02]}
+  - {name: d256-mlr0.04, set: [model.d_model=256, model.n_head=4, model.n_kv_head=2, optim.lr=0.002, optim.muon_lr=0.04]}
+  - {name: d256-mlr0.08, set: [model.d_model=256, model.n_head=4, model.n_kv_head=2, optim.lr=0.002, optim.muon_lr=0.08]}
+  # the other scale rule (rms: update size like AdamW's), width 256 and 128
+  - {name: d256-rms-mlr0.002, set: [model.d_model=256, model.n_head=4, model.n_kv_head=2, optim.lr=0.002, optim.muon_lr=0.002, optim.muon_scale=rms]}
+  - {name: d256-rms-mlr0.004, set: [model.d_model=256, model.n_head=4, model.n_kv_head=2, optim.lr=0.002, optim.muon_lr=0.004, optim.muon_scale=rms]}
+  - {name: d256-rms-mlr0.008, set: [model.d_model=256, model.n_head=4, model.n_kv_head=2, optim.lr=0.002, optim.muon_lr=0.008, optim.muon_scale=rms]}
+  # width 128: the full Muon learning-rate sweep (embedding/norm part at AdamW's 8e-3) ...
+  - {name: d128-mlr0.005, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=0.008, optim.muon_lr=0.005]}
+  - {name: d128-mlr0.01, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=0.008, optim.muon_lr=0.01]}
+  - {name: d128-mlr0.02, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=0.008, optim.muon_lr=0.02]}
+  - {name: d128-mlr0.04, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=0.008, optim.muon_lr=0.04]}
+  - {name: d128-mlr0.08, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=0.008, optim.muon_lr=0.08]}
+  - {name: d128-mlr0.16, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=0.008, optim.muon_lr=0.16]}
+  # ... how the AdamW part (embedding, norm gains) wants its own rate: the 8e-3 column is above
+  - {name: d128-mlr0.02-alr0.004, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=0.004, optim.muon_lr=0.02]}
+  - {name: d128-mlr0.02-alr0.016, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=0.016, optim.muon_lr=0.02]}
+  - {name: d128-mlr0.04-alr0.004, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=0.004, optim.muon_lr=0.04]}
+  - {name: d128-mlr0.04-alr0.016, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=0.016, optim.muon_lr=0.04]}
+  - {name: d128-rms-mlr0.004, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=0.008, optim.muon_lr=0.004, optim.muon_scale=rms]}
+  - {name: d128-rms-mlr0.008, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=0.008, optim.muon_lr=0.008, optim.muon_scale=rms]}
+  - {name: d128-rms-mlr0.016, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=0.008, optim.muon_lr=0.016, optim.muon_scale=rms]}
+  - {name: d128-rms-mlr0.032, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=0.008, optim.muon_lr=0.032, optim.muon_scale=rms]}

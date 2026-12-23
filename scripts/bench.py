@@ -1,7 +1,7 @@
 """Benchmark the training step: tokens/s, MFU, peak memory, and where the time goes.
 
-Runs the real step (forward, backward, unscale+clip, AdamW) on synthetic random tokens, so it needs
-no data. Synthetic is fine: the cost of a step does not depend on token values, and the data loader
+Runs the real step (forward, backward, unscale+clip, optimizer) on synthetic random tokens, so it
+needs no data. Synthetic is fine: the cost of a step does not depend on token values, and the loader
 is measured separately (it does ~3M tok/s vs ~45k tok/s for the GPU, so it is not the bottleneck).
 
 Usage:
@@ -28,7 +28,7 @@ import torch
 
 from tinygpt.config import Config, load_config
 from tinygpt.model import GPT
-from tinygpt.optim import AdamW, LossScaler, split_decay_groups
+from tinygpt.optim import LossScaler, build_optimizer
 from tinygpt.utils.device import maybe_compile, resolve_device
 from tinygpt.utils.dist import (
     DistContext,
@@ -62,10 +62,7 @@ def _bench(cfg: Config, steps: int, warmup: int, profile: bool, dctx: DistContex
         model = GPT(m).to(device)
         if dctx.active:
             broadcast_parameters(model)
-        opt = AdamW(
-            split_decay_groups(model, cfg.optim.weight_decay, cfg.optim.lr),
-            lr=cfg.optim.lr, betas=cfg.optim.betas, eps=cfg.optim.eps, foreach=cfg.optim.foreach,
-        )  # fmt: skip
+        opt = build_optimizer(model, cfg.optim)  # AdamW, or Muon + AdamW with optim.name=muon
         scaler = LossScaler(enabled=info.needs_loss_scaling, foreach=cfg.optim.foreach)
         fwd = maybe_compile(model, t.compile, t.compile_mode, info)
         g = torch.Generator(device="cpu").manual_seed(0)

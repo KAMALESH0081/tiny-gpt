@@ -17,6 +17,7 @@ Also report val loss (nats/token), tokens/s, peak memory, and wall-clock.
 | 2026-12-22 | **base-tinystories** | base 18.9M, WSD lr 3e-3 (200 warmup, 20% decay), 65,536 tok/step, fp16 + loss scaling, seed 1337 | Kaggle Tesla T4 (1 of 2 GPUs) | 380.1M (5,800 steps, 1 epoch) | **0.486** | 1.406 | 45.3k avg (8,436 s) | val bpb: 0.824 @250, 0.619 @1000, 0.570 @2000, 0.551 @3000, 0.540 @4000, 0.519 @5000, 0.486 @5800; train loss 1.37 at end; 0 skipped fp16 steps. Checkpoint: D:\tinygpt_data\runs\base-tinystories\last.pt |
 | 2026-12-22 | ddp-smoke-t4x2 | base 18.9M, same config and seed as base-tinystories (lr plateau, no decay), **torch.compile + 2-GPU data parallel** | Kaggle Tesla T4 x2 | 16.4M (250 steps) | 0.821 @ 250 | 2.377 @ 250 | **160.9k steady** (steps 20-250, 3.4x the first run) | first run had val bpb 0.824 / loss 2.384 at step 250; train loss within 0.03 of it at every logged step (identical to 4 decimals through step 50); 0 skipped fp16 steps; compile took ~30 s |
 | 2026-12-22 | smoke-kaggle-t4-resume | same run, resumed from step-197 checkpoint (previous kernel output attached) to step 400 | Kaggle Tesla T4 (1 of 2 GPUs) | 26.2M (400 steps) | 0.735 @ step 400 (0.944 @ 200, 0.822 @ 300) | 2.127 @ step 400 | 46.6k steady (data copied to /tmp first) | train loss 2.11 @ step 400; 0 skipped fp16 steps; run took 291 s after resume |
+| 2026-12-22 to 12-23 | **phase6-sweeps** | 114 runs in stages A-D (proxy 3.7M to 18.9M; see "Phase 6 sweeps" below); the 19M confirmation: Muon (spectral lr 0.007, fp16 Newton-Schulz) against AdamW (lr 2e-3), WSD 20%, 32,768 tok/step | Kaggle Tesla T4 x2, one run per GPU | 100M (19M runs), 25M-100M (proxy) | **0.5352** (Muon, 2 seeds) vs 0.5513 (AdamW) | 1.549 vs 1.596 | 78k / 70k (Muon, GPU 0 / 1), 80k / 72k (AdamW) | 6.54 hours of Kaggle session time in all; recipe in D-016; ablation table #1 below |
 
 ## Model facts (Phase 3, default `configs/base.yaml`)
 
@@ -130,9 +131,359 @@ optimizer 0.7%. Profiler (3 steps): matmul (`aten::mm`) is only ~20% of GPU time
 dtype-cast copies ~16%, memory-efficient attention backward ~11%. The CPU spends 45% of its time waiting on a full
 command queue ("Command Buffer Full"), i.e. the GPU is the bottleneck, not kernel launches.
 
-## Ablation tables (Phases 6–7)
+## Benchmarks (Phase 6): the proxy model and Muon
 
-Fixed-token comparison at N tokens, plus fixed-time comparison at T minutes. ≥ 2 seeds where affordable.
+Kaggle session 5 (`tinygpt-bench`, 2 x T4 visible, torch 2.11 + cu130), synthetic tokens, 32,768 tokens per step,
+20 timed steps after 5 warmup steps, `torch.compile` unless noted. Rows of one table come from one process each.
+
+**GPU tests (`tests/test_gpu.py`): 6 passed in 52 s**, including the three new Muon ones. Newton-Schulz in fp16 vs fp32 on
+the GPU: cosine 0.999995. Muon fast path (`foreach`) vs the plain loop: max abs difference 4.8e-8. Muon + fp16 autocast
++ `torch.compile` overfit test: loss 9.782 -> 1.845 with 0 skipped steps.
+
+| Model (compiled unless noted) | Tok/s | ms/step | MFU | Peak mem | Notes |
+|---|---|---|---|---|---|
+| Proxy d128 (3.67M), micro-batch 32 | **229,103** | 143.0 | 12.2% | 4.37 GB | first step (compile) 30 s |
+| Proxy d128, micro-batch 16 x accum 2 | 228,792 | 143.2 | 12.2% | 2.23 GB | same speed, half the memory |
+| Proxy d128, eager | 104,522 | 313.5 | 5.6% | 9.30 GB | compile is 2.19x here |
+| d256 (10.1M) | 108,204 | 302.8 | 14.3% | 5.67 GB | |
+| d384 (18.9M, the base model) | 70,415 | 465.4 | 16.4% | 6.97 GB | micro-batch 32; 80k with micro-batch 16 in Phase 5 |
+
+The proxy is not launch-bound (12% MFU, the same as the big model), so a 60M-token run takes about 4.4 minutes of GPU time
+plus about 50 s of start-up (imports, 30 s of compile, evaluations).
+
+| Optimizer, d128 | Tok/s | ms/step | Optimizer share of the step |
+|---|---|---|---|
+| AdamW (the Phase 5 implementation) | 215,184 | 152.3 | 6.4% |
+| Muon, plain loop, fp32 Newton-Schulz | 177,798 | 184.3 | 24.4% |
+| Muon, `foreach` fast path, fp32 | 197,385 | 166.0 | 4.9% |
+| Muon, `foreach` fast path, fp16 | 195,072 | 168.0 | 4.1% |
+
+**Reading it.** The plain-loop Muon spends a quarter of the step in the optimizer (hundreds of tiny matmuls, launch-bound);
+batching equal-shaped matrices cuts that to 4.9%, below unfused AdamW's 6.4% (which launches hundreds of small kernels itself), so Muon's
+own cost is not the story and fp16 Newton-Schulz adds nothing at this size. The tok/s column is less clean: the variants
+differ by up to 10%, but the *same* baseline was measured at 229k and 215k within a minute, and the two baselines running at
+the same time on the two GPUs gave 216k and 249k. T4 clocks drift by that much, so a difference below ~10% in this table is
+not a result. The equal-time column of the ablation table therefore uses the tokens/s of the sweep runs themselves.
+(The same stage at width 384 failed because of an argument-order mistake in the launcher script, fixed since; not repeated,
+because the step there is 465 ms and Muon's ~8 ms optimizer phase cannot matter.)
+
+**Two processes at once, one per GPU** (what a sweep does): 215,710 and 249,483 tok/s, against 215k-229k for one process
+alone, so the Kaggle machine's CPU is enough for two runs at once and the sweep throughput is ~2x that of one run.
+
+## Phase 6 sweeps (proxy models, Kaggle 2 x T4, one run per GPU)
+
+All runs: TinyStories 16k shards, 50M training tokens (1,526 steps of 32,768 tokens), warmup 3M tokens, WSD with a 20%
+linear decay to 0, weight decay 0.1, fp16 + loss scaling, `torch.compile`, validation = the whole validation set
+(1.93M tokens), metric = validation bits-per-byte. Specs: `configs/sweeps/p6*.yaml`; raw results (not in git):
+`D:\tinygpt_data\kaggle_out\<stage>\sweeps\`. Runs of one cell that differ only in the seed are averaged.
+
+### Stage A: AdamW baseline, noise floor and learning rate x width (`p6a-adamw`)
+
+Kaggle kernel `tinygpt-sweep` v1: 22 runs finished in 76.9 min (143 GPU-minutes), none failed or diverged. A run takes about 4.6 /
+7.8 / 11.6 minutes at width 128 / 256 / 384 (start-up and compile included), at 241k / 133k / 88k tokens per second per GPU
+while the other GPU is busy too.
+
+| AdamW lr \ width (val bpb, 50M tokens) | 128 (3.67M) | 256 (10.1M) | 384 (18.9M) |
+|---|---|---|---|
+| 1e-3 | 0.7123 | 0.6311 | 0.6010 |
+| 2e-3 | 0.6897 | **0.6193** | **0.5973** |
+| 4e-3 | 0.6820 ±0.0035 (n=4) | 0.6234 | 0.5988 |
+| 8e-3 | 0.6820 ±0.0025 (n=4) | 0.6661 | 0.6155 |
+| 1.6e-2 | **0.6800** | 0.7221 | 0.6577 |
+| 3.2e-2 | 0.7420 | not run | not run |
+
+**The noise floor.** Four seeds of the width-128 run at lr 4e-3 gave 0.6774, 0.6813, 0.6847, 0.6848 and at lr 8e-3 gave 0.6805,
+0.6797, 0.6852, 0.6826: both means 0.6820, standard deviations 0.0035 and 0.0025, **pooled sigma = 0.0030 bpb** (spread of
+the eight runs 0.0078). A single run is therefore only good to about +-0.006 (2 sigma). Every comparison below is judged
+against this; at width 128 the three rates 4e-3, 8e-3 and 1.6e-2 are indistinguishable (0.6820, 0.6820, 0.6800).
+
+**Does the best AdamW learning rate transfer across width? No.** Reading the optimum between the grid points
+(parabola in log2(lr) through the best point and its neighbours, `sweep_report.py --optimum`):
+
+| Width | Best grid lr | Interpolated best lr | Val bpb at the best grid point |
+|---|---|---|---|
+| 128 | 1.6e-2 (a plateau from 4e-3 to 1.6e-2) | 1.2e-2 | 0.6800 |
+| 256 | 2e-3 | 2.4e-3 | 0.6193 |
+| 384 | 2e-3 | 2.3e-3 | 0.5973 |
+
+The best rate drops about 5x between width 128 and 256 and then stays (fitted exponent -1.55 over the three widths, driven
+by the first step; with a noise of 0.003 the 256-versus-384 difference is not resolved). Taking the width-128 rate to
+width 384 costs +0.018 bpb at 8e-3 and +0.060 at 1.6e-2 (6 and 20 sigma); taking the width-384 rate down to width 128 costs +0.008 (about 2.6
+sigma). This is the standard-parametrisation behaviour that muP is built to remove, and the reason every size needs its own sweep.
+At the same 50M tokens the wider models are better: 0.680 -> 0.619 -> 0.597.
+
+Five runs skipped 2-3 of their 1,526 fp16 steps (loss-scale overflow): width 128 at 1.6e-2 and 3.2e-2, width 256 at 4e-3 and
+8e-3, width 384 at 4e-3. No run diverged.
+
+### Stage B: Muon (`p6b-muon`)
+
+Kernel `tinygpt-sweep` v2: 26 runs in 98.4 min, none failed, diverged or skipped a step. Hybrid optimizer: Muon (spectral
+scale, `foreach` fast path, fp32 Newton-Schulz, momentum 0.95, Nesterov, 5 iterations) on the 56 block matrices, AdamW on
+the tied embedding and the norm gains at `optim.lr` (stage A's best: 8e-3 / 2e-3 / 2e-3 for width 128 / 256 / 384).
+
+| Muon lr (spectral) \ width (val bpb, 50M tokens) | 128 | 256 | 384 |
+|---|---|---|---|
+| 0.005 | 0.6562 | not run | not run |
+| 0.01 | **0.6547** | **0.5965** | **0.5759** |
+| 0.02 | 0.6598 ±0.0014 (n=3, see below) | 0.6061 | 0.5825 |
+| 0.04 | 0.6685 ±0.0022 (n=3) | 0.6133 | 0.5926 |
+| 0.08 | 0.6791 | 0.6276 | 0.6093 |
+| 0.16 | 0.6940 | not run | 0.6367 |
+
+**Muon beats AdamW at every width, at equal tokens, by far more than the noise (sigma 0.003):**
+
+| Width | AdamW best (stage A) | Muon best | Difference | In sigma (single run vs the reference) |
+|---|---|---|---|---|
+| 128 | 0.6820 (mean of 8 seeds at two rates) | 0.6547 | -0.0273 (-4.0%) | -8.5 |
+| 256 | 0.6193 | 0.5965 (rms 0.5955) | -0.0228 (-3.7%) | -5.4 |
+| 384 | 0.5973 | 0.5759 | -0.0214 (-3.6%) | -5.1 |
+
+Muon is ahead at every point of the validation curve, not only at the end: width 128 at steps 305 / 610 / 915 / 1220 / 1526 reads
+0.830 / 0.755 / 0.729 / 0.713 / 0.655 for Muon against 0.936 / 0.809 / 0.770 / 0.745 / 0.681 for AdamW (width 384: 0.764 / 0.683 /
+0.653 / 0.634 / 0.576 against 0.842 / 0.727 / 0.683 / 0.655 / 0.597).
+
+**What it costs.** With the fp32 Newton-Schulz used here Muon's tokens per second, median over the runs of each width, is **0.97x /
+0.87x / 0.83x** of AdamW's at width 128 / 256 / 384 (234k vs 242k, 117k vs 134k, 74k vs 89k tok/s). The iteration is
+cubic in the width (115 GFLOP per step at 384, in fp32, which a T4 does without tensor cores), so the overhead is negligible
+for the proxy and 20% for the 19M model. The fix is the fp16 Newton-Schulz that the GPU tests validated (cosine 0.999995 to fp32);
+it is used from the next stage on (its speed: a cross-kernel estimate in stage C, and the same-kernel, same-GPU measurement in
+stage D, which found 0.97x of AdamW at width 384). Equal-token comparisons are unaffected (the dtype does
+not change the result), but at width 384 the equal-*time* gap is smaller than the equal-token gap until fp16 is on.
+
+**The learning rate and width.** The best spectral rate at width 128 is 0.008 (parabola; the grid points 0.005 and 0.01 differ
+by 0.0015, inside the noise). At widths 256 and 384 the best point of the grid is its *lowest* one (0.01), so the true optimum
+is 0.01 or lower and the grid has to be extended downwards (done in the next stage). So far this is consistent with a rate that
+does not move with width, against AdamW's 5x fall in stage A; it is not yet a verdict.
+The two scale rules are one family: rms = spectral x 0.2 sqrt(fan_in) (2.3 at width 128, 3.2 at 256, 3.9 at 384), and the
+measured optima map onto each other at width 128 (rms 0.004 <-> spectral 0.009). With the rms rule the best rate falls from
+<= 0.004 (width 128) to <= 0.002 (256) because the rule contains a sqrt(width); the spectral rule has no such factor.
+Best values: rms 0.6541 (128) and 0.5955 (256), equal to spectral within noise.
+
+**The AdamW part barely matters.** At Muon lr 0.02 and 0.04 (width 128) the embedding/norm rate 4e-3 / 8e-3 / 1.6e-2 gives 0.6609 /
+0.6603 / 0.6582 and 0.6710 / 0.6673 / 0.6671: differences of at most 0.004, about one sigma. 8e-3 stays.
+
+### Stage C: width transfer, batch size, schedules, tricks (`p6c1`, `p6c2`, `p6c3`)
+
+Kernel `tinygpt-sweep` v3: 53 runs in 131.4 min (230 GPU-minutes), none failed, diverged or skipped a step (p6c1 22 runs in
+71.5 min, p6c2 11 runs in 8.7 min, p6c3 20 runs in 50.7 min). Recipe from stage B unless a run says otherwise: Muon (spectral
+scale), muon lr 0.01, embedding/norm lr 8e-3 at width 128 and 2e-3 at 256 / 384, 32,768 tokens per step, 50M tokens, WSD with
+a 20% linear decay. The width-256 and width-384 runs of this stage use the fp16 Newton-Schulz (`optim.muon_ns_dtype=fp16`).
+
+**C0. The Muon learning rate does transfer across width.** Stage B's grid ended at its best point for widths 256 and 384, so
+it was extended downwards (0.005, 0.0025). Spectral scale, val bpb at 50M tokens (stage B and C pooled; at width 128 only the
+runs with the embedding rate at 8e-3):
+
+| Muon lr \ width | 128 | 256 | 384 |
+|---|---|---|---|
+| 0.0025 | 0.6646 | 0.6042 | 0.5812 |
+| 0.005 | 0.6562 | 0.5973 | **0.5744** |
+| 0.01 | **0.6547** | **0.5965** | 0.5755 (fp32 0.5759, fp16 0.5752) |
+| 0.02 | 0.6603 | 0.6061 | 0.5825 |
+| 0.04 | 0.6673 | 0.6133 | 0.5926 |
+| 0.08 | 0.6791 | 0.6276 | 0.6093 |
+| 0.16 | 0.6940 | not run | 0.6367 |
+| **interpolated best lr** | **0.0082** | **0.0075** | **0.0064** |
+
+The best rate moves from 0.0082 to 0.0064 while the width triples (fitted exponent -0.23; AdamW in stage A: -1.55, a 5x fall),
+and the three optima agree within what a grid of factor 2 and a noise of 0.003 can resolve (the curvature is about 0.004 bpb per
+factor 2 on either side of the best point, so each optimum is good to roughly a factor 1.4). Taking the width-128 grid rate (0.01)
+to width 384 costs +0.0011 bpb (0.3 sigma); AdamW's width-128 plateau (4e-3 to 1.6e-2) costs +0.0015, +0.018 or +0.060 there.
+**One sweep at width 128 (4 minutes a run) therefore sets the Muon rate for the 19M model: about 0.007.** Caveat: only the
+Muon rate transfers; the AdamW rate of the embedding/norm group was still set per width (stage B: it matters little, at most
+0.004). fp16 Newton-Schulz costs no loss: width 384 at lr 0.01 gives 0.5752 against 0.5759 with fp32 (same seed).
+
+**Speed with fp16 Newton-Schulz** (median tokens/s per run, T4; AdamW and fp32 Muon are from the stage A and B kernels, so
+this is a cross-kernel comparison with the usual +-10% drift): width 256 134k AdamW, 117k fp32 Muon (0.87x), **126k fp16 Muon
+(0.94x)**; width 384 89k, 74k (0.83x), **80k (0.90x)**. These ratios inherit the drift of the AdamW baseline (89k at width 384
+in stage A, 80k and 72k on the two GPUs in stage D), so they are not the figure to use: stage D2 ran AdamW and fp16 Muon in
+the same kernel on the same two GPUs and found **0.97x at width 384** (see D2).
+
+**C1. Batch size at a fixed 50M tokens** (width 128, three learning rates per size around 0.01 x sqrt(batch / 32,768); 32k is
+stage B's grid):
+
+| Tokens per step | Steps | Best lr tried (parabola) | Val bpb at the best lr | vs 32k | tok/s |
+|---|---|---|---|---|---|
+| 16,384 | 3,052 | 0.0071 (0.0066) | 0.6595 | +0.0048 (1.1 sigma) | 222k |
+| **32,768** | 1,526 | 0.01 (0.0082) | **0.6547** | | 238k |
+| 65,536 | 763 | 0.0141 (0.0104) | 0.6639 | +0.0092 (2.2 sigma) | 242k |
+| 131,072 | 381 | 0.01, the lowest tried | 0.6889 | +0.0342 (8 sigma) | 247k |
+| 262,144 | 191 | 0.0141, the lowest tried | 0.7690 | +0.1143 (27 sigma) | 219k |
+
+(sigma of a difference of two single runs = 0.0030 x sqrt 2 = 0.0042.) **At this budget the loss stops improving, then degrades,
+once the batch passes 32k tokens: the critical batch size of this model at 50M tokens is between 32k and 64k.** Below it a smaller
+batch costs only a little (16k is within noise but 7% slower in tokens/s); above it the same tokens in fewer steps cost real loss.
+Throughput is flat from 16k to 262k tokens per step (219k to 247k), so on one T4 a bigger batch buys no speed. The best Muon
+rate rises only weakly with the batch (0.0066 / 0.0082 / 0.0104, about batch^0.33, against the sqrt rule's 0.5); at 128k and 256k
+the lowest rate tried won, so those two optima are not bracketed (a parabola through the three points puts the 128k optimum near
+0.003 and gains about 0.005, nowhere near the 0.034 gap). The critical batch size grows as the loss falls
+(McCandlish et al. 2018), so the base model's 65,536 tokens per step at 380M tokens is not contradicted by this 50M-token result,
+but it is also not confirmed by it; the proxy recipe stays at 32,768.
+
+**C2. WSD against cosine, and the decay.** One constant-learning-rate run (`stable`, 2,432 steps = 79.7M tokens, snapshots at
+608 / 912 / 1,216 / 1,368 / 2,432) and a decay branched off it for every budget, against cosine runs from scratch (val bpb):
+
+| Budget | cosine from scratch | WSD linear | WSD sqrt | WSD cosine |
+|---|---|---|---|---|
+| 760 steps (24.9M tokens) | 0.7060 | 0.6976 | **0.6959** | 0.7007 |
+| 1,520 steps (49.8M) | 0.6555 | 0.6542 | **0.6519** | 0.6564 |
+| 3,040 steps (99.6M) | **0.6221** | 0.6253 | 0.6225 | 0.6267 |
+
+All decays cover the last 20% and end at 0. **WSD matches cosine** (within 0.005 at 50M and 100M tokens, 0.005 to 0.010 better
+at 25M) **while one constant-LR run serves every budget**: for three budgets the WSD branches cost 80M + 35M = 115M tokens of
+training against 175M for the three cosine runs, and each further budget costs only its decay. What the decay buys is large:
+the constant-LR run stands at 0.7554 / 0.7129 / 0.6997 / 0.6899 at steps 608 / 1,216 / 1,824 / 2,432, the decayed branches end
+0.055 to 0.067 below the snapshot they start from. The branch is the same run as a straight one: `wsd-b1520-linear` 0.6542
+against 0.6547 (stage B) and 0.6544 / 0.6537 / 0.6577 (three seeds, p6c3) for the straight-through run.
+**Shape:** sqrt (1 - sqrt(progress)) <= linear <= cosine at all three budgets, by 0.002 to 0.003 per rung. The branches of a
+budget share their constant-LR prefix and their data order, so this ordering is less noisy than seed-to-seed (0.003), but it
+is one seed and a small effect: sqrt is a free marginal gain, not a finding to build on. **Length** (linear, 1,520 steps):
+decay over 10% / 20% / 40% of the run gives 0.6626 / 0.6542 / 0.6492, so on a short run a longer decay still helps (0.4 against
+0.2: -0.0050, 1.2 sigma; 0.1 against 0.2: +0.0084, 2.0 sigma); the WSD literature suggests 10-20% suffices at long horizons.
+
+**C3. The small-model tricks: none helps.** Width 128, 3 seeds each (1337 / 1338 / 1339), Muon baseline sigma = 0.0021 (the
+pooled stage A figure is 0.0030). A difference counts beyond 2 standard errors, i.e. 0.0034 with three seeds on each side:
+
+| Variant | Params | Val bpb (3 seeds) | vs baseline | In std. errors | tok/s | Verdict |
+|---|---|---|---|---|---|---|
+| baseline (Muon, tied, SwiGLU) | 3.67M | 0.6552 +-0.0021 | | | 239k | |
+| z-loss 1e-4 | 3.67M | 0.6548 +-0.0020 | -0.0004 | -0.3 | 234k | no effect |
+| logit soft-cap 30 | 3.67M | 0.6545 +-0.0022 | -0.0007 | -0.4 | 202k | no effect, 15% slower |
+| ReLU^2 (ffn 576, same params) | 3.67M | 0.6537 +-0.0023 | -0.0015 | -0.9 | 238k | no effect |
+| untied head, normal init | 5.77M | 0.6571 +-0.0021 | +0.0018 | +1.1 | 232k | no effect |
+| untied head, zero init | 5.77M | 0.6533 +-0.0004 | -0.0020 | -1.1 | 239k | no effect (+2.1M params) |
+| ReLU^2 at muon lr 0.005 / 0.02 (1 seed) | 3.67M | 0.6582 / 0.6575 | | | | the best rate does not move |
+
+No trick moves the loss by more than 1.2 standard errors; the best two means (zero-init head, ReLU^2) are 0.002 below the
+baseline, which three seeds cannot tell from noise and which is smaller than the 0.003 a single run wobbles by. Resolving 0.002 would
+take about ten seeds of each; not worth the GPU hours. These are stability measures (logit capping and z-loss bound the logit
+growth that destabilises large or low-precision runs, a zero-init readout is muP's rule), and this setting (QK-norm, tied
+embeddings, loss-scaled fp16, Muon, 50M tokens) never needed them. The soft-cap's 15% slowdown is an extra elementwise pass
+(forward and backward) over the 32,768 x 16,384 logits; it was not profiled. Nothing is adopted.
+
+**What stage C settles for the recipe:** Muon rate about 0.007 at any width; 32k tokens per step at this budget; WSD with a decay
+of at least 20% (sqrt shape marginally ahead); none of the five tricks. Stage D (next) confirms it on the 19M model and compares
+tokenizers.
+
+### Stage D: the 19M confirmation and the tokenizer size (`p6d2-confirm`, `p6d1-tokenizer`)
+
+Kernel `tinygpt-sweep` v4: 13 runs in 85.5 min (158 GPU-minutes; p6d2 4 runs in 54.6 min, p6d1 9 runs in 30.2 min), none failed,
+diverged or skipped a step, and the 32k-vocabulary runs fitted in memory (micro-batch 16 x 2 accumulation steps). The four
+stages used 392 kernel minutes in all: **6.54 h** of the 7 h that were approved.
+
+**D2. Does the proxy's recipe hold on the 19M model?** d384 (18.88M parameters), **100M tokens** (3,052 steps of 32,768 tokens,
+twice the budget of the sweeps), 20% linear decay, warmup 92 steps. Muon takes the rate found on the width-128 proxy, **0.007**,
+untouched (spectral scale, fp16 Newton-Schulz, 2e-3 for the embedding and norm gains); AdamW takes its stage A optimum, 2e-3.
+Neither was re-tuned for 100M tokens. Each optimizer ran once on each GPU, so the pairs on one GPU are comparable (GPU 1 was
+about 10% slower than GPU 0 for both optimizers).
+
+| Run | GPU | Tokens | Val bpb | ms per step | Steady tok/s | Training time |
+|---|---|---|---|---|---|---|
+| Muon, seed 1337 | 0 | 100.0M | **0.5352** | 421 | 77.8k | 21.4 min |
+| Muon, seed 1338 | 1 | 100.0M | **0.5352** | 470 | 69.7k | 23.9 min |
+| AdamW | 0 | 100.0M | 0.5513 | 410 | 79.9k | 20.8 min |
+| AdamW, 11% more tokens | 1 | 111.4M | 0.5454 | 456 | 71.8k | 25.8 min |
+
+(Training time = tokens / steady tokens per second, without the compile and the five evaluations. Standard errors below use
+sigma = 0.003 for a difference between the mean of two Muon runs and one AdamW run: 0.0037.)
+
+- **Equal tokens: Muon is 0.0161 bpb better (-2.9%, 4.4 standard errors).** The two seeds agree to four decimals at the end,
+  though their curves differ by up to 0.0017 before the decay; two runs cannot estimate the noise, so 0.003 stays the yardstick.
+- **Equal time: Muon is still ahead.** AdamW with 11% more tokens is 0.0102 worse (2.8 standard errors) although it trained 8%
+  *longer* than Muon on the same GPU (25.8 against 23.9 min). Taking AdamW's two points (0.038 bpb per doubling of tokens; the
+  proxy's slope was 0.036) to exactly Muon's time, which buys AdamW 2.8% more tokens, gives 0.5497: **0.0145 better (4.0
+  standard errors)**.
+- **Speed: fp16 Muon runs at 0.97x of AdamW** at width 384 (0.973 on GPU 0, 0.970 on GPU 1), a 3% cost. The cross-kernel 0.90x
+  of stage C was mostly clock drift.
+- **Token efficiency:** AdamW needs about **134M tokens (1.34x) to reach the loss Muon has at 100M**. At 50M tokens (width 384,
+  stages A and B: 0.5973 against 0.5759, a gap of 0.0214) the same arithmetic gives 1.5x. The advantage is real and shrinks as
+  the token budget grows.
+- **Where the gap lives.** Gap in val bpb (Muon mean minus AdamW) at 20 / 40 / 60 / 80 / 100% of the run: -0.048 / -0.027 /
+  -0.017 / -0.009 / **-0.016**. At the constant rate AdamW catches up, and the final decay is worth more to Muon (0.0605 bpb
+  between step 2,440 and the end) than to AdamW (0.0530), which opens the gap again. Muon reaches AdamW's loss in 1.25 to 1.36x
+  fewer steps.
+
+**D1. Tokenizer size.** BPE vocabularies of 8,192 / 16,384 / 32,768 tokens, each trained on TinyStories only, validated on the
+same documents (the split is by document hash). Width 128, 250 MB of training text for each (60.3M / 59.9M / 59.8M tokens,
+1,841 / 1,827 / 1,824 steps), three Muon rates each, micro-batch 16 x 2, otherwise the proxy recipe. Val bpb, one run per cell:
+
+| Vocab | Params (embedding share) | Bytes per token | Muon lr 0.0035 | 0.007 | 0.014 | Tokens/s | Text MB/s |
+|---|---|---|---|---|---|---|---|
+| 8,192 | 2.62M (40%) | 4.144 | 0.6514 | **0.6466** | 0.6501 | 282k | 1.17 |
+| 16,384 | 3.67M (57%) | 4.175 | 0.6510 | **0.6464** | 0.6473 | 214k | 0.89 |
+| 32,768 | 5.77M (73%) | 4.182 | 0.6493 | 0.6466 | **0.6451** | 174k | 0.73 |
+
+(Tokens/s is the median of the three runs of a row; text MB/s = tokens/s x bytes per token.)
+
+- **The three vocabularies tie in bits-per-byte.** At the common rate 0.007 they differ by 0.0002; at the best rate of each by at
+  most 0.0015, against a standard error of 0.0042 for the difference of two single runs (and taking the best of three rates
+  flatters each minimum a little). The 8k and 16k curves are bracketed at 0.007 (parabola optima 0.0074 and 0.0089); the 32k
+  one was still falling at the largest rate, 0.014, the edge of the grid.
+- **Small vocabularies start slower and catch up.** At 20% of the run the loss is 0.8106 (8k) / 0.8027 (16k) / 0.8023 (32k), at
+  80% 0.7040 / 0.7033 / 0.7027, and after the decay 0.6466 / 0.6465 / 0.6467 (the lr 0.007 runs).
+- **What differs is cost.** The embedding and softmax matrix is 40% / 57% / 73% of the proxy's parameters, and the throughput
+  falls from 1.17 MB of text per second (8k) to 0.89 (16k) and 0.73 (32k): 32k is 19% slower than 16k for no measurable gain, 8k
+  is 31% faster. On the 19M model the embedding is a third of the parameters, so the gaps will be smaller (not measured).
+- **Scope.** TinyStories has a small vocabulary and repetitive text (all three tokenizers compress it to about 4.2 bytes per
+  token), which is why the size does not matter here. FineWeb-Edu, the other part of the Phase 8 mix, has a long tail of rare
+  words that a bigger vocabulary may serve better; this table says nothing about that.
+
+**What stage D settles.** (1) The recipe tuned on the 3.7M proxy carries over to the 18.9M model without re-tuning: Muon beats
+AdamW by 0.016 bpb at 100M tokens and by 0.010 to 0.015 at equal wall-clock, for 3% of the throughput. (2) The gain is a
+token-efficiency factor of 1.3 to 1.5x that shrinks as the budget grows (1.5x at 50M tokens, 1.3x at 100M); whether it survives
+Phase 8's 0.5 to 1B tokens is not known. (3) On TinyStories the vocabulary size is a question of speed, not of quality.
+
+## Ablation tables (Phases 6-7)
+
+Fixed-token comparison at N tokens, plus fixed-time comparison at T minutes; at least 2 seeds where affordable.
+
+### Table #1: the recipe (Phase 6)
+
+**1a. The proxy** (width 128, 3.67M parameters, 50M tokens). The reference is the baseline of stage C3: Muon (spectral, lr
+0.01), WSD with a 20% linear decay, 32,768 tokens per step, tied head, SwiGLU, val bpb 0.6552 +-0.0021 (3 seeds); the other
+rows are one seed unless an n says otherwise. "Std. errors" = difference / (0.003 x sqrt(1/n + 1/3)). "@ equal time" corrects the
+value for the speed relative to the reference, with the proxy's slope of 0.0362 bpb per doubling of tokens, wherever the speed
+differs by more than 5%.
+
+| Variant | Params | Val bpb @ 50M tokens | vs reference (std. errors) | Speed | Val bpb @ equal time | Verdict |
+|---|---|---|---|---|---|---|
+| **Reference**: Muon (spectral, lr 0.01), WSD 20% linear, 32k tokens/step | 3.67M | 0.6552 +-0.0021 (n=3) | | 1.00x | same | |
+| AdamW (lr 4e-3 / 8e-3, tuned) | 3.67M | 0.6820 +-0.0028 (n=8) | +0.0268 (+13.2) | 1.02x | same | **worse: Muon adopted** |
+| Muon, rms scale (lr 0.004) | 3.67M | 0.6541 | -0.0012 (-0.3) | 1.00x | same | equal; spectral kept (its rate transfers across width; rms's best rate fell with width) |
+| Muon lr 0.005 | 3.67M | 0.6562 | +0.0009 (+0.3) | 0.97x | same | equal (optimum 0.0064 to 0.0082) |
+| Muon lr 0.02 | 3.67M | 0.6603 | +0.0051 (+1.5) | 0.96x | same | equal within noise, trending worse |
+| Cosine instead of WSD (from scratch) | 3.67M | 0.6555 | +0.0003 (+0.1) | 1.00x | same | equal; WSD kept (one run serves every budget) |
+| WSD with sqrt decay | 3.67M | 0.6519 | -0.0033 (-1.0) | 1.00x | same | marginal gain, one seed |
+| WSD decay 10% (linear) | 3.67M | 0.6626 | +0.0073 (+2.1) | 1.00x | same | worse |
+| WSD decay 40% (linear) | 3.67M | 0.6492 | -0.0060 (-1.7) | 1.00x | same | better on a short run, below 2 std. errors |
+| 16k tokens/step (lr 0.007) | 3.67M | 0.6595 | +0.0043 (+1.2) | 0.93x | 0.6635 (+2.4) | no better, slower: worse at equal time |
+| 64k tokens/step (lr 0.014) | 3.67M | 0.6639 | +0.0087 (+2.5) | 1.03x | same | worse |
+| 128k tokens/step (lr 0.01) | 3.67M | 0.6889 | +0.0337 (+9.7) | 1.04x | same | much worse |
+| 256k tokens/step (lr 0.014) | 3.67M | 0.7690 | +0.1137 (+32.8) | 0.92x | 0.7733 (+34.1) | much worse |
+| Logit soft-cap 30 | 3.67M | 0.6545 +-0.0022 (n=3) | -0.0007 (-0.3) | 0.85x | 0.6631 (+3.2) | no gain, 15% slower: **worse at equal time** |
+| z-loss 1e-4 | 3.67M | 0.6548 +-0.0020 (n=3) | -0.0004 (-0.2) | 0.99x | same | no effect |
+| ReLU^2 MLP (ffn 576, same params) | 3.67M | 0.6537 +-0.0023 (n=3) | -0.0015 (-0.6) | 1.00x | same | no effect |
+| Untied head, normal init | 5.77M | 0.6571 +-0.0021 (n=3) | +0.0018 (+0.7) | 0.98x | same | no effect, +2.1M params |
+| Untied head, zero init | 5.77M | 0.6533 +-0.0004 (n=3) | -0.0020 (-0.8) | 1.01x | same | no effect, +2.1M params |
+
+**1b. The 19M model** (d384, 18.88M parameters, 100M tokens, one AdamW run per row, two Muon seeds). Std. errors as in D2.
+
+| Variant | Tokens | Training time | Val bpb | vs Muon (std. errors) | Verdict |
+|---|---|---|---|---|---|
+| **Muon** (spectral lr 0.007 from the proxy, fp16 Newton-Schulz), seeds 1337 / 1338 | 100M | 21.4 / 23.9 min | **0.5352** / **0.5352** | | reference |
+| AdamW (lr 2e-3) | 100M | 20.8 min | 0.5513 | +0.0161 (+4.4) | **worse at equal tokens** |
+| AdamW, interpolated to Muon's training time | 103M | same as Muon's | 0.5497 (estimate) | +0.0145 (+4.0) | **worse at equal time** |
+| AdamW with 11% more tokens | 111M | 25.8 min (8% more than Muon) | 0.5454 | +0.0102 (+2.8) | worse even with more time |
+
+**1c. Tokenizer size** (width 128, 250 MB of training text each, best of three Muon rates; the std. error of a difference of
+two single runs is 0.0042).
+
+| Vocab | Params | Val bpb | Text MB/s | Verdict |
+|---|---|---|---|---|
+| 8,192 | 2.62M | 0.6466 (lr 0.007) | 1.17 | ties with 16k; 31% faster |
+| 16,384 | 3.67M | 0.6464 (lr 0.007) | 0.89 | reference (the tokenizer in use) |
+| 32,768 | 5.77M | 0.6451 (lr 0.014, the grid's edge) | 0.73 | ties with 16k; 19% slower |
+
+### Table #2: architecture (Phase 7)
 
 | Variant | Params (total/active) | Val bpb @ N tok | Val bpb @ T min | Verdict |
 |---|---|---|---|---|

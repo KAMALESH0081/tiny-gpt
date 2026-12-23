@@ -1,0 +1,41 @@
+# Phase 6, stage C3: the small-model tricks of the roadmap, each against the same Muon baseline, 3 seeds each.
+#   softcap     logits -> 30 * tanh(logits / 30)                       (Gemma-2 style final-logit cap)
+#   zloss       + 1e-4 * logsumexp(logits)^2                           (PaLM)
+#   untied      separate output head, ordinary init (+2.1M parameters)
+#   untied-zero separate output head, all-zero init (muP "zero readout"; loss starts at ln V)
+#   relu2       squared-ReLU MLP (Primer); ffn_dim=576 keeps the parameter count of the SwiGLU baseline (3.67M)
+# Width 128, 50M tokens (1,526 steps), the same Muon recipe as stage B/C1 (muon lr 0.01, embedding lr 8e-3).
+# Seed noise is 0.003 bpb, so with 3 seeds a trick has to gain about 0.005 to count (sweep_report.py --baseline base).
+# About 50 minutes on 2 x T4.
+name: p6c3-tricks
+base: configs/proxy.yaml
+common:
+  - optim.name=muon
+  - optim.foreach=true
+  - optim.muon_lr=0.01
+  - optim.lr=0.008
+tokens: 50e6
+warmup_tokens: 3e6
+evals: 5
+runs:
+  - {name: base-s1337, set: [train.seed=1337]}
+  - {name: softcap-s1337, set: [model.logit_softcap=30, train.seed=1337]}
+  - {name: zloss-s1337, set: [model.z_loss=1e-4, train.seed=1337]}
+  - {name: untied-s1337, set: [model.tie_embeddings=false, train.seed=1337]}
+  - {name: untied-zero-s1337, set: [model.tie_embeddings=false, model.head_zero_init=true, train.seed=1337]}
+  - {name: relu2-s1337, set: [model.mlp=relu2, model.ffn_dim=576, train.seed=1337]}
+  - {name: base-s1338, set: [train.seed=1338]}
+  - {name: softcap-s1338, set: [model.logit_softcap=30, train.seed=1338]}
+  - {name: zloss-s1338, set: [model.z_loss=1e-4, train.seed=1338]}
+  - {name: untied-s1338, set: [model.tie_embeddings=false, train.seed=1338]}
+  - {name: untied-zero-s1338, set: [model.tie_embeddings=false, model.head_zero_init=true, train.seed=1338]}
+  - {name: relu2-s1338, set: [model.mlp=relu2, model.ffn_dim=576, train.seed=1338]}
+  - {name: base-s1339, set: [train.seed=1339]}
+  - {name: softcap-s1339, set: [model.logit_softcap=30, train.seed=1339]}
+  - {name: zloss-s1339, set: [model.z_loss=1e-4, train.seed=1339]}
+  - {name: untied-s1339, set: [model.tie_embeddings=false, train.seed=1339]}
+  - {name: untied-zero-s1339, set: [model.tie_embeddings=false, model.head_zero_init=true, train.seed=1339]}
+  - {name: relu2-s1339, set: [model.mlp=relu2, model.ffn_dim=576, train.seed=1339]}
+  # ReLU^2 changes what the Muon matrices see: does its best rate move? (one seed each, half and double)
+  - {name: relu2-mlr0.005, set: [model.mlp=relu2, model.ffn_dim=576, optim.muon_lr=0.005]}
+  - {name: relu2-mlr0.02, set: [model.mlp=relu2, model.ffn_dim=576, optim.muon_lr=0.02]}

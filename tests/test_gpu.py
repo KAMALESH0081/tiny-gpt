@@ -96,3 +96,62 @@ def test_compiled_training_step_reduces_loss():
         losses.append(loss.item())
     assert losses[-1] < losses[0] - 1.0
     assert scaler.skipped_steps == 0
+
+
+# ---- Muon (Phase 6) --------------------------------------------------------------------------
+
+
+def test_fp16_newton_schulz_on_the_gpu_matches_fp32():
+    from tinygpt.optim import newton_schulz
+
+    g = torch.randn(384, 1024, generator=torch.Generator().manual_seed(0)).cuda()
+    ref, low = newton_schulz(g), newton_schulz(g, dtype=torch.float16)
+    cos = _cosine(low.flatten(), ref.flatten())
+    print(f"fp16 vs fp32 Newton-Schulz on the GPU: cosine {cos:.6f}")
+    assert cos > 0.9999  # the T4 has fp16 tensor cores but no bf16: fp16 is what Muon can use
+
+
+def test_muon_foreach_matches_the_loop_on_the_gpu():
+    from tinygpt.config import OptimConfig
+    from tinygpt.optim import build_optimizer
+
+    def stepped(foreach: bool):
+        model, _, _ = _model_and_batch()
+        cfg = OptimConfig(name="muon", foreach=foreach, lr=3e-3, muon_lr=0.02)
+        opt = build_optimizer(model, cfg)
+        g = torch.Generator(device="cuda").manual_seed(1)
+        for _ in range(3):
+            for p in model.parameters():
+                p.grad = torch.randn(p.shape, generator=g, device="cuda")
+            opt.step()
+        return torch.cat([p.detach().reshape(-1) for p in model.parameters()])
+
+    a, b = stepped(False), stepped(True)
+    print(f"Muon loop vs foreach on the GPU: max abs diff {(a - b).abs().max().item():.2e}")
+    assert torch.allclose(a, b, atol=1e-4)
+
+
+def test_muon_training_step_reduces_loss_with_fp16_and_compile():
+    if torch.cuda.get_device_capability() < (7, 0):
+        pytest.skip("torch.compile needs compute capability >= 7.0")
+    from tinygpt.config import OptimConfig
+    from tinygpt.optim import LossScaler, build_optimizer
+
+    model, x, y = _model_and_batch()
+    cfg = OptimConfig(name="muon", foreach=True, lr=3e-3, muon_lr=0.02, muon_ns_dtype="fp16")
+    opt = build_optimizer(model, cfg)
+    scaler = LossScaler(enabled=True)
+    fwd = torch.compile(model)
+    losses = []
+    for _ in range(15):  # overfit one batch with fp16 autocast, loss scaling and fp16 Newton-Schulz
+        with torch.autocast("cuda", dtype=torch.float16):
+            _, loss = fwd(x, y)
+        scaler.scale_loss(loss).backward()
+        _, ok = scaler.unscale_and_clip(model.parameters(), 1.0)
+        if ok:
+            opt.step()
+        opt.zero_grad(set_to_none=True)
+        losses.append(loss.item())
+    print(f"Muon fp16 overfit: loss {losses[0]:.3f} -> {losses[-1]:.3f}")
+    assert losses[-1] < losses[0] - 1.0
+    assert scaler.skipped_steps == 0

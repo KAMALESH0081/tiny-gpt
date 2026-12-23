@@ -2,10 +2,12 @@
 
 warmup + cosine : linear warmup, then half-cosine decay to min_lr at the last step.
 WSD             : warmup-stable-decay (Hu et al. 2024, MiniCPM; Hägele et al. 2024). Warmup, then
-                  a long CONSTANT phase, then a short linear decay over the last `decay_frac`
+                  a long CONSTANT phase, then a short decay over the last `decay_frac`
                   of training. Because the stable phase has no dependence on the total length,
                   you can branch a decay off any checkpoint, extend a run, or stop early
                   and still get a good model: ideal for short, resumable free GPU sessions.
+                  The decay can be "linear", "sqrt" (1 - sqrt(progress): drops fast, then
+                  flattens; the best shape in Hägele et al.) or "cosine".
 """
 
 from __future__ import annotations
@@ -13,6 +15,18 @@ from __future__ import annotations
 import math
 
 from tinygpt.config import OptimConfig
+
+
+def decay_fraction(progress: float, shape: str) -> float:
+    """How far from peak towards the floor the LR has moved, ``progress`` in [0, 1] into the decay.
+
+    0 at the start of the decay, 1 at its end. All three shapes meet at both ends and differ only
+    in between: "sqrt" moves fastest at the start, "cosine" is slowest at both ends."""
+    if shape == "sqrt":
+        return math.sqrt(progress)
+    if shape == "cosine":
+        return 0.5 * (1.0 - math.cos(math.pi * progress))
+    return progress
 
 
 def lr_at(step: int, cfg: OptimConfig, max_steps: int) -> float:
@@ -29,4 +43,4 @@ def lr_at(step: int, cfg: OptimConfig, max_steps: int) -> float:
     if step < decay_start:
         return peak
     progress = min((step - decay_start) / max(max_steps - decay_start, 1), 1.0)
-    return peak + (floor - peak) * progress
+    return peak + (floor - peak) * decay_fraction(progress, cfg.decay_shape)

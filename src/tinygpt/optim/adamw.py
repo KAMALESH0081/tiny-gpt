@@ -21,6 +21,8 @@ from typing import Any
 
 import torch
 
+from tinygpt.optim.base import GroupedOptimizer
+
 
 def split_decay_groups(
     model: torch.nn.Module, weight_decay: float, lr: float
@@ -36,7 +38,7 @@ def split_decay_groups(
     ]
 
 
-class AdamW:
+class AdamW(GroupedOptimizer):
     def __init__(
         self,
         params: Iterable[torch.Tensor] | Iterable[dict[str, Any]],
@@ -46,18 +48,10 @@ class AdamW:
         weight_decay: float = 0.1,
         foreach: bool = False,
     ) -> None:
+        super().__init__(
+            params, {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay}
+        )
         self.foreach = foreach
-        params = list(params)
-        if params and not isinstance(params[0], dict):
-            params = [{"params": params}]
-        self.defaults = {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay}
-        self.param_groups: list[dict[str, Any]] = []
-        for g in params:
-            group = {**self.defaults, **g}
-            group["params"] = list(group["params"])
-            self.param_groups.append(group)
-        self.state: dict[torch.Tensor, dict[str, torch.Tensor]] = {}
-        self.step_count = 0
 
     @torch.no_grad()
     def step(self) -> None:
@@ -108,31 +102,3 @@ class AdamW:
         if wd:
             torch._foreach_mul_(params, 1 - lr * wd)  # decoupled weight decay
         torch._foreach_addcdiv_(params, ms, denom, value=-lr / bias1)
-
-    def zero_grad(self, set_to_none: bool = True) -> None:
-        for group in self.param_groups:
-            for p in group["params"]:
-                if p.grad is not None:
-                    if set_to_none:
-                        p.grad = None
-                    else:
-                        p.grad.zero_()
-
-    # ---- checkpointing: state is keyed by parameter *position*, not tensor identity ----------
-    def state_dict(self) -> dict[str, Any]:
-        index = {id(p): i for i, p in enumerate(q for g in self.param_groups for q in g["params"])}
-        return {
-            "step_count": self.step_count,
-            "groups": [{k: v for k, v in g.items() if k != "params"} for g in self.param_groups],
-            "state": {index[id(p)]: dict(s) for p, s in self.state.items()},
-        }
-
-    def load_state_dict(self, sd: dict[str, Any]) -> None:
-        params = [q for g in self.param_groups for q in g["params"]]
-        self.step_count = sd["step_count"]
-        for g, saved in zip(self.param_groups, sd["groups"], strict=True):
-            g.update(saved)
-        self.state = {
-            params[i]: {k: v.to(params[i].device, copy=True) for k, v in s.items()}  # no aliasing
-            for i, s in sd["state"].items()
-        }

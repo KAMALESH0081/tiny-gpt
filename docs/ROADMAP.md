@@ -89,14 +89,16 @@ Every item is measured (tokens/s, memory, MFU) in a benchmark table (docs/EXPERI
 
 ## Part C: Make it clever (ablations)
 
-### Phase 6: Optimizer & recipe ablations ⬜
+### Phase 6: Optimizer & recipe ablations ✅
 Tiny proxy model (~2–5M) for sweeps, then confirm on the 19M model. Fixed-token **and** fixed-time comparisons.
-- [ ] **Muon** (Newton–Schulz orthogonalized momentum) for matrices + AdamW for embeddings/norms
-- [ ] LR sweep per optimizer; μP-style width transfer check (does the best LR transfer from width 128 → 384?)
-- [ ] Cosine vs WSD; batch-size sweep (critical batch size)
-- [ ] Small-model tricks: logit soft-capping, z-loss, untied head with zero init, ReLU² vs SwiGLU
-- [ ] Tokenizer size ablation (8k vs 16k vs 32k), compared in **bits-per-byte**, not loss
-- **Deliverable:** ablation table #1 (recipe).
+- [x] **Muon** (Newton–Schulz orthogonalized momentum) for matrices + AdamW for embeddings/norms: own implementation, 27 tests; beats AdamW by 0.027 bpb on the proxy and 0.016 on the 19M model (100M tokens), for a 3% slower step (D-014, D-016)
+- [x] LR sweep per optimizer; μP-style width transfer check (128 → 384): **Muon's best LR is about 0.007 at every width (fitted exponent −0.23); AdamW's falls 5× (−1.55)**
+- [x] Cosine vs WSD; batch-size sweep: WSD equals cosine and one stable run serves every budget; critical batch size 32k–64k tokens at a 50M-token budget
+- [x] Small-model tricks: soft-capping, z-loss, untied head (normal and zero init), ReLU² all within noise (3 seeds each); none adopted
+- [x] Tokenizer size ablation (8k vs 16k vs 32k), compared in **bits-per-byte**, not loss: a tie on TinyStories (0.6466 / 0.6464 / 0.6451); 16k kept
+- **Deliverable:** ablation table #1 (recipe): docs/EXPERIMENTS.md, tables 1a–1c; decisions D-014 to D-016.
+- **Learn:** why Muon orthogonalizes the update, what a noise floor is and why it comes before any ablation, what the critical batch size and WSD branching buy. Study note: docs/learning/06-optimizer-and-recipe.md.
+- **Result:** the recipe (Muon lr 0.007 + AdamW for embeddings/norms, fp16 Newton–Schulz, WSD decay ≥ 20%, 32k-token steps at a 50M-token budget, no tricks) tuned on a 3.7M proxy and confirmed on the 19M model. 114 runs, 6.54 hours of Kaggle session time (cap 7). Caveat: TinyStories only, so Phase 8 re-checks the rate, batch and vocabulary on its own mix.
 
 ### Phase 7: Architecture variants ⬜
 Each is a config flag with its own tests; compared at equal active params and equal tokens.

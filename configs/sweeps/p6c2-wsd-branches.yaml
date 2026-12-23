@@ -1,0 +1,27 @@
+# Phase 6, stage C2: WSD decays branched off the constant-LR run `stable` of p6c1 (WSD's whole point:
+# one long constant-LR run, then a short decay for ANY budget, instead of one full run per budget).
+# Budgets 760 / 1,520 / 3,040 steps (25M / 50M / 100M tokens), decay shapes linear / sqrt / cosine, over the last 20%;
+# a branch starts at 80% of its budget, which is a snapshot of `stable` (608 / 1,216 / 2,432). The decay-length
+# runs (10%, 40% of 1,520) start at 1,368 / 912. A branch equals a straight run of the same schedule bit for bit
+# (tests/test_recipe.py), so these numbers compare directly with the cosine runs of p6c1.
+# Needs p6c1 in the same output folder; each branch is a short run (a minute or two, mostly start-up).
+name: p6c2-wsd-branches
+base: configs/proxy.yaml
+common:
+  - optim.name=muon
+  - optim.foreach=true
+  - optim.muon_lr=0.01
+  - optim.lr=0.008
+runs:
+  - {name: wsd-b760-linear, set: [train.max_steps=760, train.eval_interval=152, optim.warmup_steps=92, optim.decay_frac=0.2, optim.decay_shape=linear], resume_from: p6c1-schedules-batch/stable/snap_608.pt}
+  - {name: wsd-b760-sqrt, set: [train.max_steps=760, train.eval_interval=152, optim.warmup_steps=92, optim.decay_frac=0.2, optim.decay_shape=sqrt], resume_from: p6c1-schedules-batch/stable/snap_608.pt}
+  - {name: wsd-b760-cosine, set: [train.max_steps=760, train.eval_interval=152, optim.warmup_steps=92, optim.decay_frac=0.2, optim.decay_shape=cosine], resume_from: p6c1-schedules-batch/stable/snap_608.pt}
+  - {name: wsd-b1520-linear, set: [train.max_steps=1520, train.eval_interval=304, optim.warmup_steps=92, optim.decay_frac=0.2, optim.decay_shape=linear], resume_from: p6c1-schedules-batch/stable/snap_1216.pt}
+  - {name: wsd-b1520-sqrt, set: [train.max_steps=1520, train.eval_interval=304, optim.warmup_steps=92, optim.decay_frac=0.2, optim.decay_shape=sqrt], resume_from: p6c1-schedules-batch/stable/snap_1216.pt}
+  - {name: wsd-b1520-cosine, set: [train.max_steps=1520, train.eval_interval=304, optim.warmup_steps=92, optim.decay_frac=0.2, optim.decay_shape=cosine], resume_from: p6c1-schedules-batch/stable/snap_1216.pt}
+  - {name: wsd-b3040-linear, set: [train.max_steps=3040, train.eval_interval=608, optim.warmup_steps=92, optim.decay_frac=0.2, optim.decay_shape=linear], resume_from: p6c1-schedules-batch/stable/snap_2432.pt}
+  - {name: wsd-b3040-sqrt, set: [train.max_steps=3040, train.eval_interval=608, optim.warmup_steps=92, optim.decay_frac=0.2, optim.decay_shape=sqrt], resume_from: p6c1-schedules-batch/stable/snap_2432.pt}
+  - {name: wsd-b3040-cosine, set: [train.max_steps=3040, train.eval_interval=608, optim.warmup_steps=92, optim.decay_frac=0.2, optim.decay_shape=cosine], resume_from: p6c1-schedules-batch/stable/snap_2432.pt}
+  # how long the decay should be (linear, budget 1,520 steps): 10% and 40% instead of 20%
+  - {name: wsd-b1520-linear-df0.1, set: [train.max_steps=1520, train.eval_interval=304, optim.warmup_steps=92, optim.decay_frac=0.1, optim.decay_shape=linear], resume_from: p6c1-schedules-batch/stable/snap_1368.pt}
+  - {name: wsd-b1520-linear-df0.4, set: [train.max_steps=1520, train.eval_interval=304, optim.warmup_steps=92, optim.decay_frac=0.4, optim.decay_shape=linear], resume_from: p6c1-schedules-batch/stable/snap_912.pt}

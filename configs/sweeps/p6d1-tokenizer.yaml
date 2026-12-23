@@ -1,0 +1,35 @@
+# Phase 6, stage D1: tokenizer size, compared in bits per byte at an EQUAL AMOUNT OF TEXT.
+#
+# Three byte-level BPE vocabularies trained on the same TinyStories text (8,192 / 16,384 / 32,768 tokens) and
+# three models that differ only in the embedding table (the body is the same 1.57M parameters; the parameter
+# counts are 2.62M / 3.67M / 5.77M). Tokens are not comparable across tokenizers (a bigger vocabulary packs more
+# text into a token), so everything is measured per byte of text:
+#   - the budget is 2.5e8 bytes of text per run (60M tokens for 8k, 59.9M for 16k, 59.8M for 32k) instead of
+#     a number of tokens (`text_bytes`: tokens = bytes / bytes_per_token of the run's own dataset);
+#   - the validation text is the same for all three (the split is by document hash, not by token), and
+#     val bpb = val loss / ln 2 / (bytes per token) divides out the tokenizer (D-006).
+# The hidden cost of a big vocabulary on a small model: the output layer is a d x V matmul per token, which at
+# width 128 and 32k is 4.2M multiply-adds against 1.6M for all the weight matmuls of the 8 layers, so throughput
+# (in bytes of text per second) is recorded too. Three Muon learning rates per size (the recipe's 0.007 and a factor 2 either side), because the
+# best rate may move with the vocabulary.
+# Data: kamal2026/tinygpt-tinystories (16k) plus the -8k and -32k datasets (see notebooks/kaggle_sweep).
+# About 30 minutes on 2 x T4.
+#
+# Read it: python scripts/sweep_report.py <dir>/p6d1-tokenizer --rows optim.muon_lr --cols model.vocab_size
+name: p6d1-tokenizer
+base: configs/proxy.yaml
+common:
+  - optim.name=muon
+  - optim.foreach=true
+  - optim.lr=0.008
+  - train.micro_batch_size=16   # the same 32,768 tokens per step as 32 x 1, but half the logits in memory:
+  - train.grad_accum_steps=2    # 32 sequences x a 32k vocabulary = 2 GB of fp16 logits (4 GB in fp32); same speed (bench)
+text_bytes: 2.5e8
+warmup_tokens: 3e6
+evals: 5
+grid:
+  tokenizer:
+    v32k: [data.dataset=tinystories_32k, model.vocab_size=32768]
+    v16k: [data.dataset=tinystories, model.vocab_size=16384]
+    v8k: [data.dataset=tinystories_8k, model.vocab_size=8192]
+  optim.muon_lr: [0.0035, 0.007, 0.014]   # the recipe's 0.007 and a factor 2 either side

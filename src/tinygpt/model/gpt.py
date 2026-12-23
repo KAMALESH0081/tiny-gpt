@@ -1,10 +1,11 @@
 """The baseline dense GPT: a modern Llama-style decoder-only transformer (Phase 3).
 
-    tokens → embedding → [ x + Attn(RMSNorm(x)) ; x + SwiGLU(RMSNorm(x)) ] × n_layer
-           → RMSNorm → LM head (tied with the embedding) → logits
+    tokens → embedding → [ x + Attn(RMSNorm(x)) ; x + MLP(RMSNorm(x)) ] × n_layer
+           → RMSNorm → LM head (tied with the embedding) → (soft-capped) logits
 
-Every feature is a ModelConfig flag so later phases can ablate it; MLA, MoE and MTP slot into
-Attention / the MLP position / the head without changing this skeleton.
+The MLP is SwiGLU by default (ReLU² optional). Every feature is a ModelConfig flag so later
+phases can ablate it; MLA, MoE and MTP slot into Attention / the MLP position / the head without
+changing this skeleton.
 """
 
 from __future__ import annotations
@@ -19,8 +20,8 @@ from torch.utils.checkpoint import checkpoint
 from tinygpt.config import ModelConfig
 from tinygpt.model.attention import Attention
 from tinygpt.model.kv_cache import KVCache
-from tinygpt.model.loss import chunked_cross_entropy
-from tinygpt.model.mlp import SwiGLU
+from tinygpt.model.loss import chunked_cross_entropy, softcap_logits
+from tinygpt.model.mlp import make_mlp
 from tinygpt.model.norm import RMSNorm
 from tinygpt.model.rope import RotaryEmbedding
 
@@ -33,7 +34,7 @@ class Block(nn.Module):
         self.attn_norm = RMSNorm(cfg.d_model, cfg.norm_eps)
         self.attn = Attention(cfg)
         self.mlp_norm = RMSNorm(cfg.d_model, cfg.norm_eps)
-        self.mlp = SwiGLU(cfg.d_model, cfg.ffn_dim)
+        self.mlp = make_mlp(cfg)
 
     def forward(self, x, rope, cache=None, layer_idx=0, start_pos=0):
         x = x + self.attn(self.attn_norm(x), rope, cache, layer_idx, start_pos)
@@ -65,6 +66,8 @@ class GPT(nn.Module):
         for name, p in self.named_parameters():
             if name.endswith(("attn.wo.weight", "mlp.w_down.weight")):
                 nn.init.normal_(p, mean=0.0, std=res_std)
+        if self.cfg.head_zero_init:  # (config guarantees the head is untied)
+            nn.init.zeros_(self.lm_head.weight)  # all first logits are 0: loss starts at ln(V)
 
     def num_parameters(self) -> int:
         """Total parameters, counting a tied embedding/head matrix once."""
@@ -114,10 +117,11 @@ class GPT(nn.Module):
         if targets is not None and self.cfg.ce_chunk_tokens > 0 and not last_only:
             z = self.cfg.z_loss if self.training else 0.0
             loss = chunked_cross_entropy(
-                x, self.lm_head.weight, targets, self.cfg.ce_chunk_tokens, z
-            )
+                x, self.lm_head.weight, targets, self.cfg.ce_chunk_tokens, z,
+                self.cfg.logit_softcap,
+            )  # fmt: skip
             return None, loss
-        logits = self.lm_head(x)
+        logits = softcap_logits(self.lm_head(x), self.cfg.logit_softcap)  # no-op when cap = 0
 
         loss = None
         if targets is not None:

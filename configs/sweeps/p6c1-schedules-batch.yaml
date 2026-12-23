@@ -1,0 +1,47 @@
+# Phase 6, stage C1: Muon at width 128 (the proxy), then the questions that need a tuned optimizer.
+#
+# Stage B settled the optimizer: Muon (spectral scale, lr 0.01) beats AdamW at every width by 0.021-0.027 bpb.
+# Everything here uses it. The width-128 recipe is optim.muon_lr=0.01, optim.lr=8e-3 (embedding and norm gains),
+# batch 32,768 tokens, warmup 92 steps (3M tokens), WSD 20% linear decay, unless a run says otherwise.
+#   (1) widths 384 / 256 / 128: the Muon learning rate BELOW 0.01, where stage B's grid ended. Newton-Schulz in
+#       fp16 here (stage B used fp32): the d384 run at 0.01 is stage B's best run again, so it also checks that the
+#       fp16 iteration costs no loss, and its speed is the fp16 speed
+#   (2) `stable`: constant learning rate for 2,432 steps with snapshots; p6c2 branches every decay off it
+#   (3) batch size 16k ... 262k tokens per step at a fixed 50M tokens, three learning rates each (critical batch size)
+#   (4) cosine schedule from scratch at 25M / 50M / 100M tokens, to put against the WSD branches of p6c2
+# About 65-70 minutes on 2 x T4 (long runs first).
+name: p6c1-schedules-batch
+base: configs/proxy.yaml
+common:
+  - optim.name=muon
+  - optim.foreach=true
+  - optim.muon_lr=0.01
+  - optim.lr=0.008
+runs:
+  # (1) the Muon learning rate at widths 384 / 256 / 128, below stage B's lowest point (0.01).
+  #     fp16 Newton-Schulz here (stage B's d384 runs used fp32): speed is compared in stage D, next to AdamW.
+  - {name: d384-mlr0.01-fp16, set: [model.d_model=384, model.n_head=6, model.n_kv_head=2, optim.lr=0.002, optim.muon_lr=0.01, optim.muon_ns_dtype=fp16, train.max_steps=1526, train.eval_interval=305, optim.warmup_steps=92]}
+  - {name: d384-mlr0.005-fp16, set: [model.d_model=384, model.n_head=6, model.n_kv_head=2, optim.lr=0.002, optim.muon_lr=0.005, optim.muon_ns_dtype=fp16, train.max_steps=1526, train.eval_interval=305, optim.warmup_steps=92]}
+  - {name: d384-mlr0.0025-fp16, set: [model.d_model=384, model.n_head=6, model.n_kv_head=2, optim.lr=0.002, optim.muon_lr=0.0025, optim.muon_ns_dtype=fp16, train.max_steps=1526, train.eval_interval=305, optim.warmup_steps=92]}
+  # (2) the constant-learning-rate run all the WSD decays branch from (p6c2): 2,432 steps = 80M tokens
+  - {name: stable, set: [optim.decay_frac=0.0, train.max_steps=2432, train.eval_interval=608, optim.warmup_steps=92, "train.snapshot_steps=[608,912,1216,1368,2432]"]}
+  - {name: cosine-b3040, set: [optim.schedule=cosine, train.max_steps=3040, train.eval_interval=608, optim.warmup_steps=92]}
+  - {name: d256-mlr0.005-fp16, set: [model.d_model=256, model.n_head=4, model.n_kv_head=2, optim.lr=0.002, optim.muon_lr=0.005, optim.muon_ns_dtype=fp16, train.max_steps=1526, train.eval_interval=305, optim.warmup_steps=92]}
+  - {name: d256-mlr0.0025-fp16, set: [model.d_model=256, model.n_head=4, model.n_kv_head=2, optim.lr=0.002, optim.muon_lr=0.0025, optim.muon_ns_dtype=fp16, train.max_steps=1526, train.eval_interval=305, optim.warmup_steps=92]}
+  # (3) batch size at a fixed 50M tokens: lr = 0.01 * sqrt(batch / 32,768) times 0.5, 1, 2 (32,768 is stage B)
+  - {name: batch16k-mlr0.00354, set: [train.micro_batch_size=16, train.grad_accum_steps=1, optim.muon_lr=0.00354, train.max_steps=3052, train.eval_interval=610, optim.warmup_steps=183]}
+  - {name: batch16k-mlr0.00707, set: [train.micro_batch_size=16, train.grad_accum_steps=1, optim.muon_lr=0.00707, train.max_steps=3052, train.eval_interval=610, optim.warmup_steps=183]}
+  - {name: batch16k-mlr0.0141, set: [train.micro_batch_size=16, train.grad_accum_steps=1, optim.muon_lr=0.0141, train.max_steps=3052, train.eval_interval=610, optim.warmup_steps=183]}
+  - {name: batch64k-mlr0.00707, set: [train.micro_batch_size=32, train.grad_accum_steps=2, optim.muon_lr=0.00707, train.max_steps=763, train.eval_interval=152, optim.warmup_steps=46]}
+  - {name: batch64k-mlr0.0141, set: [train.micro_batch_size=32, train.grad_accum_steps=2, optim.muon_lr=0.0141, train.max_steps=763, train.eval_interval=152, optim.warmup_steps=46]}
+  - {name: batch64k-mlr0.0283, set: [train.micro_batch_size=32, train.grad_accum_steps=2, optim.muon_lr=0.0283, train.max_steps=763, train.eval_interval=152, optim.warmup_steps=46]}
+  - {name: batch128k-mlr0.01, set: [train.micro_batch_size=32, train.grad_accum_steps=4, optim.muon_lr=0.01, train.max_steps=381, train.eval_interval=76, optim.warmup_steps=23]}
+  - {name: batch128k-mlr0.02, set: [train.micro_batch_size=32, train.grad_accum_steps=4, optim.muon_lr=0.02, train.max_steps=381, train.eval_interval=76, optim.warmup_steps=23]}
+  - {name: batch128k-mlr0.04, set: [train.micro_batch_size=32, train.grad_accum_steps=4, optim.muon_lr=0.04, train.max_steps=381, train.eval_interval=76, optim.warmup_steps=23]}
+  - {name: batch256k-mlr0.0141, set: [train.micro_batch_size=32, train.grad_accum_steps=8, optim.muon_lr=0.0141, train.max_steps=191, train.eval_interval=38, optim.warmup_steps=11]}
+  - {name: batch256k-mlr0.0283, set: [train.micro_batch_size=32, train.grad_accum_steps=8, optim.muon_lr=0.0283, train.max_steps=191, train.eval_interval=38, optim.warmup_steps=11]}
+  - {name: batch256k-mlr0.0566, set: [train.micro_batch_size=32, train.grad_accum_steps=8, optim.muon_lr=0.0566, train.max_steps=191, train.eval_interval=38, optim.warmup_steps=11]}
+  # (4) cosine schedule from scratch at three budgets (steps of 32,768 tokens: 25M, 50M, 100M)
+  - {name: cosine-b1520, set: [optim.schedule=cosine, train.max_steps=1520, train.eval_interval=304, optim.warmup_steps=92]}
+  - {name: cosine-b760, set: [optim.schedule=cosine, train.max_steps=760, train.eval_interval=152, optim.warmup_steps=92]}
+  - {name: d128-mlr0.0025, set: [optim.muon_lr=0.0025, train.max_steps=1526, train.eval_interval=305, optim.warmup_steps=92]}

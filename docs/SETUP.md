@@ -30,10 +30,41 @@ python scripts/show_config.py configs/base.yaml
 
 ## 3. Kaggle (2× T4)
 
-- Notebook settings: Accelerator **GPU T4 ×2**, Internet **on**, Persistence **files**.
-- PyTorch is preinstalled; just `pip install -e .` the cloned repo.
-- Checkpoints go to `/kaggle/working/` and are saved as a Kaggle Dataset between sessions.
-  A launcher notebook arrives in Phase 4.
+We use **script kernels with the internet off** and **private datasets** (the Kaggle CLI is in the venv; the API token lives
+only in `~/.kaggle/access_token`, never in the repo). Everything a kernel needs is a dataset:
+
+| Dataset (private) | Holds | Updated with |
+|---|---|---|
+| `kamal2026/tinygpt-code` | `src/ configs/ scripts/ tests/ pyproject.toml` + the 16k tokenizer | `kaggle datasets version -p <staging folder> -m "<message>" -r tar` after every code change |
+| `kamal2026/tinygpt-tinystories` | 16k-vocab uint16 shards + `meta.json` (380M training tokens) | rarely |
+| `kamal2026/tinygpt-tinystories-8k`, `-32k` | the same corpus tokenized with 8k / 32k vocabularies (Phase 6 tokenizer ablation) | rarely |
+
+Kernels (one folder each under `notebooks/`, with a `kernel-metadata.json`; GPU on, internet off):
+
+| Folder | Kernel | What it does |
+|---|---|---|
+| `notebooks/kaggle/` | `tinygpt-train` | one real training run, 1 or 2 GPUs (`torch.distributed.run`), resumes from the previous session's output |
+| `notebooks/kaggle_bench/` | `tinygpt-bench` | short benchmarks and the GPU tests (`tests/test_gpu.py`) with synthetic tokens |
+| `notebooks/kaggle_sweep/` | `tinygpt-sweep` | a list of sweep specs (`configs/sweeps/*.yaml`), one training run per GPU, two at a time |
+
+```powershell
+.venv\Scripts\kaggle.exe kernels push -p notebooks/kaggle_sweep          # queue it (waits for a free GPU)
+.venv\Scripts\kaggle.exe kernels status kamal2026/tinygpt-sweep           # QUEUED -> RUNNING -> COMPLETE
+.venv\Scripts\kaggle.exe kernels output kamal2026/tinygpt-sweep -p D:/tinygpt_data/kaggle_out/<name>
+python scripts/sweep_report.py D:/tinygpt_data/kaggle_out/<name>/sweeps/<sweep name> --sort
+```
+
+Practical notes: a kernel session is at most 12 h and the weekly GPU quota is about 30 h; the queue wait varies from
+minutes to an hour or more; shards are copied to the local disk first (reading the input mount cold was several times slower); a run that must
+survive a session end resumes from `last.pt` (attach the previous output as a kernel source).
+
+For sweeps, `MAX_MINUTES` in `notebooks/kaggle_sweep/sweep_kaggle.py` is the budget of the *whole session* (all listed specs
+share it; no new run starts after it, runs already going finish), so the GPU hours are bounded before you push; a session
+that overruns the plan skips the last runs and says so in the log instead of running on. `kernels output` of a sweep that
+keeps WSD snapshots is large (184 MB for stage C, about 4 minutes), run it in the background; `scripts/sweep_report.py`
+takes several sweep folders at once and pools their runs (run names must differ). When timing two variants against each
+other, compare only runs of one kernel on one GPU: the two Kaggle GPUs differed by 10%, and one kernel against another by
+up to 10% more (D-016).
 
 ## 4. Create the GitHub repository
 

@@ -1,0 +1,23 @@
+# Laptop check of the whole Phase 6 toolchain on real data (CPU, about 4 minutes per run).
+# NOT a result: 0.8M tokens say nothing about final quality. It shows that Muon trains, that the
+# sweep runner / report work, and what Muon costs per step on a CPU.
+#   python scripts/sweep.py configs/sweeps/p6-cpu-smoke.yaml --out D:/tinygpt_data/sweeps \
+#       --set data.data_dir=D:/tinygpt_data
+name: p6-cpu-smoke
+base: configs/proxy.yaml
+common:
+  - train.device=cpu
+  - train.precision=fp32
+  - model.seq_len=256
+  - train.micro_batch_size=8
+  - train.grad_accum_steps=1
+  - train.log_interval=20
+  - train.eval_steps=8
+  - train.ckpt_interval=100000
+  - optim.warmup_steps=40
+tokens: 819200          # 400 steps of 2,048 tokens
+evals: 4
+grid:
+  optimizer:
+    adamw: [optim.name=adamw]
+    muon: [optim.name=muon, optim.muon_lr=0.02, optim.foreach=true]

@@ -1,0 +1,25 @@
+# Phase 6 proxy model: width 128, 8 layers, 2 query / 1 KV heads (head_dim stays 64, so wider
+# models just have more heads). About 3.7M parameters with the 16k vocabulary, small enough to
+# sweep dozens of recipes on a T4 in an evening; the best settings are then confirmed on the 19M
+# base model (width 384). Only what differs from the base config is written here.
+# Run sweeps with scripts/sweep.py (configs/sweeps/*.yaml); on a GPU add `--set train.compile=true`.
+extends: base.yaml
+
+model:
+  d_model: 128
+  n_head: 2
+  n_kv_head: 1
+
+optim:
+  lr: 6.0e-3            # a starting point: the learning-rate sweep (p6a) finds the real optimum
+  warmup_steps: 100
+
+train:
+  run_name: proxy
+  micro_batch_size: 32
+  grad_accum_steps: 1   # 32 x 1 x 1024 = 32,768 tokens per step (half of the base model's)
+  max_steps: 3000       # about 100M tokens
+  log_interval: 20
+  eval_interval: 600
+  eval_steps: 0         # the whole validation set, so the metric does not hinge on a few windows
+  ckpt_interval: 1000

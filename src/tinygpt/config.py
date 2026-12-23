@@ -43,14 +43,26 @@ class ModelConfig:
     n_layer: int = 8
     n_head: int = 6  # query heads → head_dim = d_model / n_head = 64
     n_kv_head: int = 2  # GQA (Ainslie et al., 2023): KV heads shared by groups of query heads
-    ffn_dim: int | None = None  # None → ~8/3·d_model rounded to 64 (SwiGLU keeps params ≈ 4·d FFN)
+    # None → 8/3·d_model for SwiGLU or 4·d_model for ReLU², rounded to 64. Both give the same
+    # parameter count (3 matrices of 8/3·d == 2 matrices of 4·d), so the MLP choice is a fair
+    # ablation.
+    ffn_dim: int | None = None
+    mlp: Literal["swiglu", "relu2"] = "swiglu"  # relu2 = squared ReLU (Primer, So et al., 2021)
     rope_theta: float = 10_000.0  # RoPE base frequency (Su et al., 2021)
     qk_norm: bool = True  # RMSNorm on q and k: stabilises attention logits, helps in fp16
     tie_embeddings: bool = True  # share token embedding and LM head (Press & Wolf, 2017)
+    # Zero-initialise a separate (untied) LM head, so the first logits are all 0 and the first loss
+    # is exactly ln(vocab). The zero-readout rule of muP (Yang & Hu, 2021); it needs
+    # tie_embeddings=false.
+    head_zero_init: bool = False
     norm_eps: float = 1e-6
     init_std: float = 0.02
     attn_impl: Literal["manual", "sdpa"] = "sdpa"  # "manual" is the reference; sdpa = fast path
     z_loss: float = 0.0  # PaLM logit z-loss coefficient (1e-4 typical); keeps logsumexp near 0
+    # Final-logit soft-capping (Gemma 2, 2024): logits = cap * tanh(logits / cap), so no logit can
+    # exceed +-cap. 0 = off (30 is Gemma 2's value). Attention logits need no cap: QK-Norm bounds
+    # them.
+    logit_softcap: float = 0.0
     # Compute the loss this many tokens at a time instead of building all (B*T, vocab) logits
     # (0 = off). Saves GBs at micro-batch 16 for one extra matmul; then forward() returns no logits.
     ce_chunk_tokens: int = 0
@@ -60,8 +72,14 @@ class ModelConfig:
 
     def __post_init__(self) -> None:
         if self.ffn_dim is None:
-            self.ffn_dim = _round_up(int(8 * self.d_model / 3), 64)
+            hidden = 8 * self.d_model / 3 if self.mlp == "swiglu" else 4 * self.d_model
+            self.ffn_dim = _round_up(int(hidden), 64)
         _check(self.d_model % self.n_head == 0, "model.d_model must be divisible by model.n_head")
+        _check(self.logit_softcap >= 0, "model.logit_softcap must be >= 0 (0 = off)")
+        _check(
+            not (self.head_zero_init and self.tie_embeddings),
+            "model.head_zero_init needs model.tie_embeddings=false (a tied head is the embedding)",
+        )
         _check(
             self.n_head % self.n_kv_head == 0,
             "model.n_head must be divisible by model.n_kv_head (GQA groups)",
@@ -83,7 +101,7 @@ class ModelConfig:
         in Phase 3 tests). Handy for sizing a config before writing any model code."""
         d, hd = self.d_model, self.head_dim
         attn = d * (self.n_head * hd) * 2 + d * (self.n_kv_head * hd) * 2  # q,o + k,v
-        mlp = 3 * d * self.ffn_dim  # SwiGLU: gate, up, down
+        mlp = (3 if self.mlp == "swiglu" else 2) * d * self.ffn_dim  # gate+up+down, or up+down
         norms = 2 * d + (2 * hd if self.qk_norm else 0)
         per_layer = attn + mlp + norms
         embed = self.vocab_size * d
@@ -104,7 +122,9 @@ class DataConfig:
 class OptimConfig:
     """Optimizer + LR schedule (both hand-written, see docs/ROADMAP.md Phases 4 and 6)."""
 
-    name: Literal["adamw"] = "adamw"  # "muon" arrives in Phase 6
+    # "muon" = Muon for the hidden weight matrices, AdamW for everything else (embeddings, norm
+    # gains). With "muon", `lr` is the AdamW learning rate and `muon_lr` the matrices' one.
+    name: Literal["adamw", "muon"] = "adamw"
     lr: float = 3e-3
     betas: tuple[float, float] = (0.9, 0.95)  # β2=0.95: faster adaptation, standard for LLMs
     eps: float = 1e-8
@@ -113,15 +133,32 @@ class OptimConfig:
     schedule: Literal["cosine", "wsd"] = "wsd"
     warmup_steps: int = 200
     decay_frac: float = 0.2  # WSD: fraction of training spent in the final decay
+    # Shape of the WSD decay (Hagele et al., 2024 found "sqrt" = 1 - sqrt(progress) slightly best).
+    decay_shape: Literal["linear", "sqrt", "cosine"] = "linear"
     min_lr_ratio: float = 0.0
     # Multi-tensor (torch._foreach_*) AdamW update and gradient clipping: a handful of kernel
     # launches instead of ~10 per parameter tensor. Same math as the loop version (tests compare).
+    # For Muon it also switches on the fast path: shape-batched Newton-Schulz, multi-tensor
+    # momentum.
     foreach: bool = False
+    # ---- Muon (Jordan et al., 2024), only read when name == "muon" ----------------------------
+    muon_lr: float = 0.02  # peak LR of the hidden matrices (same warmup/decay shape as `lr`)
+    muon_momentum: float = 0.95
+    muon_nesterov: bool = True
+    muon_ns_steps: int = 5  # Newton-Schulz iterations per update
+    # How the orthogonal update is scaled per matrix shape (see tinygpt/optim/muon.py):
+    # "spectral" = max(1, rows/cols)^0.5 (Jordan; keeps the best LR the same across widths),
+    # "rms" = 0.2*sqrt(max(rows, cols)) (Moonlight, Liu et al. 2025; same update RMS as AdamW).
+    muon_scale: Literal["spectral", "rms"] = "spectral"
+    muon_ns_dtype: Literal["fp32", "fp16", "bf16"] = "fp32"  # precision of the NS matmuls
 
     def __post_init__(self) -> None:
         _check(self.lr > 0, "optim.lr must be > 0")
+        _check(self.muon_lr > 0, "optim.muon_lr must be > 0")
         _check(0.0 <= self.decay_frac <= 1.0, "optim.decay_frac must be in [0, 1]")
         _check(all(0.0 <= b < 1.0 for b in self.betas), "optim.betas must be in [0, 1)")
+        _check(0.0 <= self.muon_momentum < 1.0, "optim.muon_momentum must be in [0, 1)")
+        _check(self.muon_ns_steps >= 1, "optim.muon_ns_steps must be >= 1")
 
 
 @dataclass
@@ -140,14 +177,22 @@ class TrainConfig:
     max_steps: int = 5000
     log_interval: int = 10
     eval_interval: int = 250
-    eval_steps: int = 20
+    eval_steps: int = 20  # validation micro-batches per evaluation; 0 = the whole validation set
     ckpt_interval: int = 500
     max_minutes: float = 0.0  # stop gracefully (with a checkpoint) after N minutes; 0 = no limit
+    # Also keep a copy of the checkpoint (snap_<step>.pt) at these steps. With a WSD schedule one
+    # long constant-LR run then branches into several short decays: see scripts/sweep.py.
+    snapshot_steps: list[int] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         _check(self.micro_batch_size > 0, "train.micro_batch_size must be > 0")
         _check(self.grad_accum_steps > 0, "train.grad_accum_steps must be > 0")
         _check(self.max_steps > 0, "train.max_steps must be > 0")
+        _check(self.eval_steps >= 0, "train.eval_steps must be >= 0 (0 = whole validation set)")
+        _check(
+            all(isinstance(s, int) and s > 0 for s in self.snapshot_steps),
+            "train.snapshot_steps must be a list of positive integers",
+        )
 
 
 @dataclass

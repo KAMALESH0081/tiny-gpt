@@ -20,7 +20,7 @@ Finding out honestly is the point.
 |---|---|---|
 | A. Foundations | 0 Scaffold · 1 BPE tokenizer · 2 Data · 3 Baseline GPT · 4 Trainer | ✅ Phases 0–4 |
 | B. Fast | 5 Performance pass (compile, DDP, fused ops) | ✅ 47k → ~160k tokens/s (3.4×) on 2×T4 |
-| C. Clever | 6 Muon / WSD / recipe ablations · 7 MLA / MoE / MTP · 8 Main run | ⬜ |
+| C. Clever | 6 Muon / WSD / recipe ablations · 7 MLA / MoE / MTP · 8 Main run | 🟨 ✅ Phase 6: Muon beats AdamW by 0.016 bpb (−2.9%) on the 19M model, 3% slower per step · 7–8 ⬜ |
 | D. Post-training | 9 SFT + tool calls · 10 DPO + GRPO | ⬜ |
 | E. Ship | 11 Inference + agent + demo · 12 Write-up | ⬜ |
 

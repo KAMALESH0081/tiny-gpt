@@ -192,3 +192,113 @@ is in docs/SETUP.md.
 risky variants last; warm up before timing (the first compiled step costs 25-35 s); synchronise around phases;
 synthetic tokens are fine for step cost; always check optimized paths against the plain path (tests on CPU, parity tests on the GPU).
 
+
+### D-014: Muon, and how it is combined with AdamW (Accepted, 2026-12-22)
+**Context.** Phase 6 compares optimizers. Muon (Jordan et al. 2024) replaces the momentum matrix of a 2-D weight by its
+orthogonal polar factor, computed with a few Newton-Schulz matrix-multiply iterations. We write it ourselves
+(`src/tinygpt/optim/muon.py`); `torch.optim.Muon` exists in recent PyTorch and is used only as a test oracle.
+
+**Decisions.**
+- **Muon for the hidden 2-D matrices of the transformer blocks (attention q/k/v/o, MLP); AdamW for the token
+  embedding (which is also the tied head), the untied head and every norm gain.** Muon's premise is that the weight is a
+  linear map between activations; an embedding is a lookup table and a gain is a vector. This is the split of the
+  reference implementations (modded-nanogpt, Moonlight). `partition_params` is tested for tied and untied models.
+- **Two learning rates, one schedule.** `optim.lr` is the AdamW groups' peak and `optim.muon_lr` the Muon group's; the
+  warmup/WSD/cosine *shape* is shared and each group keeps its own peak. Weight decay is decoupled for both (the
+  update is `p *= 1 - lr * wd` before the step), 0.1 on matrices and the embedding, 0 on 1-D parameters.
+- **Update scale is a flag.** `spectral` (sqrt(max(1, rows/cols)), Yang-Simon-Bernstein 2023) is the one that should
+  let the best learning rate transfer across widths; `rms` (0.2 * sqrt(max(rows, cols)), Moonlight) matches AdamW's update
+  size so AdamW's learning rate can be reused. Both stay so the width-transfer sweep can say which is better. Default
+  `spectral`.
+- **Newton-Schulz in a configurable dtype** (`muon_ns_dtype`, default fp32 for the laptop). The input is normalised
+  by its Frobenius norm first, so fp16 is safe: measured cosine to the fp32 result 0.999994 (bf16: 0.99965). On a T4,
+  which has no bf16 tensor cores, fp16 is the right choice; the GPU tests check it.
+- **A `foreach` fast path** (`optim.foreach=true`): one multi-tensor momentum update, and the Newton-Schulz iteration run
+  once per *shape* on a stacked batch instead of once per matrix. It matters because the proxy model's matrices are tiny and
+  the step is launch-bound; it is tested to equal the plain loop.
+- **State and resume.** A shared `GroupedOptimizer` base owns param groups, per-parameter state and a position-keyed
+  `state_dict` (the same format AdamW already used). `HybridOptimizer` stores `{"muon": ..., "adamw": ...}`; resuming is bit-exact
+  (tested), and loading a plain-AdamW checkpoint into a Muon run raises a clear error instead of silently restarting
+  the optimizer state.
+- **Not done:** attention-logit soft-capping (QK-Norm already bounds the logits), a muP implementation (we measure the
+  learning-rate-vs-width law instead), Muon on the embedding, distributed Muon (each rank holds the full model).
+
+**Verification.** 27 tests, including a comparison with `torch.optim.Muon` for both scale modes, the singular-value band
+of the quintic iteration, exact convergence of the cubic one to the SVD polar factor, and five deliberately broken
+variants (no shape scale, no Nesterov, no weight decay, foreach without the scale, no normalisation) that the suite catches.
+
+### D-015: The recipe flags and the experiment machine (Accepted, 2026-12-22)
+**New flags (every behaviour is a config field, all off by default so Phase 5 runs are unchanged).**
+`optim.decay_shape` (linear / sqrt / cosine WSD decay), `model.logit_softcap` (cap * tanh(logits / cap), final logits only),
+`model.mlp=relu2` (Primer; hidden 4d has the same parameter count as SwiGLU at 8d/3), `model.head_zero_init` (untied
+head, muP "zero readout": logits and gradients start at exactly 0 so the loss starts at ln V), `train.snapshot_steps` (keep
+`snap_<step>.pt` for WSD branching), `train.eval_steps: 0` (the whole validation set). z-loss already existed.
+
+**Sweeps are files.** One YAML per experiment in `configs/sweeps/` (`src/tinygpt/sweep/spec.py`): a base config, common
+overrides, a token budget, and a grid of axes. Every run is its own `scripts/train.py` process pinned to one GPU
+(`CUDA_VISIBLE_DEVICES`), two at a time on the 2 x T4: a crash or a diverged run cannot take the sweep down; each run
+starts from a clean CUDA state; and for a 4-19M model two *different* runs in parallel are much more efficient than
+data-parallel training of one (the all-reduce is 5% of a 19M step and is pure overhead at 4M). Each run writes a
+`result.json` (final and best bpb, tokens/s, skipped fp16 steps, diverged flag, val curve); a finished run is skipped when
+the sweep is started again, and a finished run whose saved config differs from the spec is *stale* and refused (so old and
+new results never mix). `--prune` deletes `last.pt` of finished runs (a Kaggle output has to be downloaded; snapshots stay).
+
+**Methodology (the part that decides whether a table can be trusted).**
+1. **Noise floor before any comparison:** the same config with several seeds; a difference counts only if it clearly
+   exceeds the spread (about 2 sigma). Reports show mean +- std (n) per cell.
+2. **One token budget per comparison, and bits-per-byte as the metric**, so widths and tokenizers are comparable.
+   Budgets are also expressible in bytes of text (`text_bytes`) for the tokenizer ablation.
+3. **Every variant gets its own tuned learning rate** (a variant that wins only because it sits closer to its optimum is
+   not a finding). The optimum is read between grid points with a parabola in log2(lr) and flagged when it sits at the
+   edge of the grid (`scripts/sweep_report.py --optimum optim.lr --by model.d_model`).
+4. **Equal-token and equal-time columns.** Equal time re-runs the more expensive variant with fewer tokens, because a
+   schedule must see its own end.
+5. **The recipe is tuned on TinyStories-only proxies** and has to be re-checked in Phase 8 (the data mix changes what is
+   best); the confirmation runs on the 19M model say how well a 3.7M proxy predicts the real one.
+
+### D-016: Phase 6 outcome: the recipe, and what is not adopted (Accepted, 2026-12-23)
+**Measured on Kaggle 2 x T4 (docs/EXPERIMENTS.md, stages A-D: 114 runs in 392 kernel minutes = 6.54 h of the 7 h Kamal approved).**
+Noise floor first: sigma = 0.003 bpb per run at width 128; a difference counts beyond 2 standard errors.
+
+| Idea | Result | Decision |
+|---|---|---|
+| Muon (hidden matrices) + AdamW (embedding, norms) against AdamW | proxy, 50M tokens: 0.6552 vs 0.6820 (-0.027, 13 std. errors); 19M model, 100M tokens: 0.5352 vs 0.5513 (-0.016, 4.4 std. errors, numbers below) | **adopt** |
+| Muon learning rate | best 0.0082 / 0.0075 / 0.0064 at width 128 / 256 / 384 (fitted exponent -0.23; AdamW -1.55, a 5x fall); the width-128 rate costs +0.0011 bpb at width 384 | **`optim.muon_lr=0.007` at every width**; tune it once on the proxy, not per size |
+| Update scale | `rms` reaches the same loss at its own best rate, but that rate fell from at most 0.004 (width 128) to at most 0.002 (width 256; both at the edge of the grid), because the rule contains sqrt(width) | **`spectral`** (the default) |
+| Newton-Schulz precision | fp16 = fp32 in loss (0.5752 vs 0.5759); Muon runs at 0.97x of AdamW's speed at width 384 with fp16 (fp32: 0.83x cross-kernel) | **`muon_ns_dtype=fp16`** on the T4; `foreach=true` |
+| Schedule | WSD matches cosine (within 0.005 at 50M and 100M tokens, 0.005-0.010 better at 25M); one stable run plus decay branches costs 115M tokens for three budgets against 175M for three cosine runs. Decay 10% is worse (+2.1 std. errors), 40% better than 20% (-1.7); sqrt shape -0.003 (one seed) | **WSD, `decay_frac` 0.2 or more** (0.3-0.4 for short runs); `linear` stays the default, `sqrt` is a free ablation on the Phase 8 branches |
+| Batch size | at 50M tokens the loss degrades above 32k tokens per step (64k +0.009, 128k +0.034, 256k +0.114); the best Muon rate grows only as batch^0.33 | the proxy keeps **32,768 tokens/step**; the critical batch size grows with the budget, so Phase 8 picks its batch with a short test on its own mix (the base run used 65,536) |
+| Logit soft-cap, z-loss, ReLU^2, untied head, zero-init untied head | every one within 1.2 standard errors of the reference (3 seeds each); the soft-cap costs 15% speed | **none adopted** (flags stay, off); SwiGLU and tied embeddings stay |
+| Tokenizer size 8k / 16k / 32k | tie in bits-per-byte at equal text (0.6466 / 0.6464 / 0.6451; the std. error of a difference is 0.0042); 32k is 19% slower than 16k, 8k 31% faster | **keep the 16k tokenizer** for TinyStories; repeat the comparison on a sample of the Phase 8 mix before training that tokenizer |
+
+The first row's 19M numbers, exactly: Muon (two seeds) **0.5352 and 0.5352**, AdamW **0.5513** at 100M tokens (-0.0161, -2.9%, 4.4 standard errors);
+at equal wall-clock AdamW is 0.0102 worse with 11% more tokens (and 8% more time), and 0.0145 worse when interpolated to Muon's
+time. Muon is a token-efficiency gain of about 1.5x at 50M tokens and 1.3x at 100M for a 3% slower step.
+
+**The recipe, as flags** (width 384, Kaggle T4): `optim.name=muon optim.foreach=true optim.muon_scale=spectral
+optim.muon_lr=0.007 optim.muon_ns_dtype=fp16 optim.lr=2e-3 optim.schedule=wsd optim.decay_frac=0.2`, weight decay 0.1,
+warmup 3M tokens (92 steps of 32,768). `optim.lr` (the AdamW rate for the embedding and the norm gains) is still set per
+width (8e-3 at width 128, 2e-3 at 256 and 384); it matters little (at most 0.004 bpb).
+
+**Why adopt Muon although its margin shrinks with the budget.** It costs 3% of the step. Even a token-efficiency factor of 1.1x
+would pay for that, and the measured factor fell from 1.5x to 1.3x between 50M and 100M tokens, not to 1.0x. What happens at
+Phase 8's 0.5-1B tokens is not measured; the base run's AdamW curve (0.486 bpb at 380M tokens) is the comparison to beat.
+
+**What is not settled (said plainly).**
+1. **TinyStories only.** The proxy and the 19M confirmation both train on TinyStories; FineWeb-Edu text can move the best
+   learning rate, the best batch and the best vocabulary size. Re-check `muon_lr`, the batch and the vocabulary with short runs at the
+   start of Phase 8.
+2. **Neither optimizer was re-tuned for 100M tokens.** AdamW's 2e-3 and Muon's 0.007 come from 50M-token sweeps.
+3. **Small samples.** The two Muon seeds at width 384 cannot estimate the noise there; the schedule-shape ordering (sqrt <=
+   linear <= cosine) is one seed; the best rates at batch 128k and 256k were at the edge of the grid (not bracketed, but
+   extrapolating the curve cannot close a 0.03-0.11 gap).
+4. **The GTX 1060 has not been measured** (command in docs/SETUP.md); fp16 Newton-Schulz was validated on the T4 only.
+
+**Method lessons.** (1) The noise floor paid for itself: at equal tokens only 5 of the 17 variants of the proxy table differ
+from the reference by more than 2 standard errors, and none of the five small-model tricks does (the soft-cap loses at equal
+time only, because it is 15% slower). (2) Compare speeds only within one kernel and on the same GPU: the cross-kernel Muon/AdamW ratio of
+stage C (0.90x) was 7 points away from the same-kernel one (0.97x), and GPU 1 of the Kaggle pair ran 10% slower than GPU 0, so
+the stage D design runs every optimizer once on each GPU. (3) Plan an equal-time run from a measured speed, not a predicted
+one: `adamw-t111` was sized for a 0.90x Muon and so trained 8% longer than Muon (the comparison stayed conservative, but its
+tokens were wasted). (4) A grid has to bracket the optimum: in stage B the best Muon rate sat on the lowest grid point at
+widths 256 and 384, which cost a second stage to extend (`sweep_report.py --optimum` flags an optimum on the edge).

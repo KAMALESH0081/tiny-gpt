@@ -22,17 +22,31 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 
+def softcap_logits(logits: torch.Tensor, cap: float) -> torch.Tensor:
+    """Final-logit soft-capping (Gemma 2, 2024): ``cap * tanh(logits / cap)``.
+
+    Behaves like the identity for |logit| << cap and saturates smoothly at +-cap, so no single
+    logit can run away (a source of late-training loss spikes). Computed in fp32. ``cap`` = 0
+    means off."""
+    if cap <= 0:
+        return logits
+    return cap * torch.tanh(logits.float() / cap)
+
+
 def chunked_cross_entropy(
     hidden: torch.Tensor,
     weight: torch.Tensor,
     targets: torch.Tensor,
     chunk_tokens: int,
     z_loss: float = 0.0,
+    softcap: float = 0.0,
 ) -> torch.Tensor:
     """Mean cross-entropy of ``hidden @ weight.T`` against ``targets``, ``chunk_tokens`` at a time.
 
     hidden: (..., d) final hidden states; weight: (V, d) LM-head matrix; targets: (...) token ids.
     z_loss > 0 adds the PaLM penalty z_loss * mean(logsumexp(logits)^2) (training only).
+    softcap > 0 squashes the logits with ``softcap_logits`` before the loss (z-loss sees the
+    capped logits too).
     """
     h = hidden.reshape(-1, hidden.size(-1))
     t = targets.reshape(-1)
@@ -42,6 +56,7 @@ def chunked_cross_entropy(
         logits = F.linear(
             h_c, weight
         ).float()  # under autocast: fp16 matmul, then fp32 for the loss
+        logits = softcap_logits(logits, softcap)
         total = F.cross_entropy(logits, t_c, reduction="sum")
         if z_loss > 0:
             total = total + z_loss * torch.logsumexp(logits, dim=-1).pow(2).sum()

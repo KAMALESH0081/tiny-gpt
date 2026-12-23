@@ -3,7 +3,8 @@
 One optimizer step =
     for each of grad_accum_steps micro-batches: forward (autocast) → loss/accum → scaled backward
     [data parallel: sum the gradients over all GPUs, one all-reduce]
-    unscale + clip gradients (skip the step if fp16 overflowed) → LR schedule → AdamW step
+    unscale + clip gradients (skip the step if fp16 overflowed) → LR schedule → optimizer step
+    (AdamW, or Muon for the hidden matrices + AdamW for the rest: Phase 6)
 
 Data parallel (Phase 5, docs/DECISIONS.md D-012): launched with torchrun, each rank runs
 grad_accum_steps / world_size micro-batches of the SAME global batch, so the optimization is
@@ -16,7 +17,9 @@ restarts at ``step * grad_accum_steps`` (batches are a pure function of (seed, i
 from __future__ import annotations
 
 import contextlib
+import json
 import math
+import statistics
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -26,7 +29,7 @@ import torch
 from tinygpt.config import Config, save_config
 from tinygpt.data.loader import PrefetchLoader, TokenShards
 from tinygpt.model import GPT
-from tinygpt.optim import AdamW, LossScaler, lr_at, split_decay_groups
+from tinygpt.optim import LossScaler, build_optimizer, lr_at
 from tinygpt.training.checkpoint import (
     find_resume_checkpoint,
     load_checkpoint,
@@ -49,10 +52,13 @@ from tinygpt.utils.repro import seed_everything
 
 @torch.no_grad()
 def evaluate(model, val: TokenShards, cfg: Config, device, amp_dtype) -> float:
-    """Mean cross-entropy (nats/token) over a fixed set of validation windows."""
+    """Mean cross-entropy (nats/token) over a fixed set of validation windows
+    (``train.eval_steps`` micro-batches; 0 = the whole validation set)."""
     model.eval()
     total, n = 0.0, 0
-    batches = val.eval_batches(cfg.train.micro_batch_size, cfg.model.seq_len, cfg.train.eval_steps)
+    batches = val.eval_batches(
+        cfg.train.micro_batch_size, cfg.model.seq_len, cfg.train.eval_steps or None
+    )
     for x, y in batches:
         x, y = x.to(device), y.to(device)
         ctx = (
@@ -103,10 +109,10 @@ def _train(cfg: Config, data_dir: str | Path | None, log: bool, ctx: DistContext
     bytes_per_token = train_shards.meta["bytes_per_token"]
 
     model = GPT(m).to(device)
-    optimizer = AdamW(
-        split_decay_groups(model, cfg.optim.weight_decay, cfg.optim.lr),
-        lr=cfg.optim.lr, betas=cfg.optim.betas, eps=cfg.optim.eps, foreach=cfg.optim.foreach,
-    )  # fmt: skip
+    optimizer = build_optimizer(model, cfg.optim)
+    # Each group's own peak LR (Muon's matrices and AdamW's embeddings peak at different values).
+    # Captured BEFORE a checkpoint is loaded: loading restores the last *scheduled* lr instead.
+    base_lrs = [g["lr"] for g in optimizer.param_groups]
     scaler = LossScaler(enabled=info.needs_loss_scaling, foreach=cfg.optim.foreach)
 
     step = 0
@@ -140,20 +146,27 @@ def _train(cfg: Config, data_dir: str | Path | None, log: bool, ctx: DistContext
               f"| precision={info.precision} | {tokens_per_step:,} tokens/step "
               f"| steps {step}->{t.max_steps}")  # fmt: skip
 
-    def save(final: bool = False) -> None:
+    def save(final: bool = False, name: str | None = None) -> None:
+        """Write last.pt (or, with ``name``, a kept copy such as snap_<step>.pt). Rank 0 only."""
         if not ctx.is_main:
             return
-        save_checkpoint(run_dir, {
+        state = {
             "model": model.state_dict(), "optimizer": optimizer.state_dict(),
             "scaler": scaler.state_dict(), "step": step, "config": asdict(cfg),
             "final": final,
-        })  # fmt: skip
+        }  # fmt: skip
+        if name is None:
+            save_checkpoint(run_dir, state)
+        else:
+            save_checkpoint(run_dir, state, name=name)
 
     def sync() -> None:
         if device.type == "cuda":
             torch.cuda.synchronize()
 
     summary: dict = {"losses": [], "val": []}
+    tps_rows: list[float] = []  # tokens/s of every logging interval (for the run's result.json)
+    snapshot_steps = set(t.snapshot_steps)
     model.train()
     start_time, t_log, tok_log = time.perf_counter(), time.perf_counter(), 0
     loss_acc, loss_n = 0.0, 0  # loss_acc stays on the device: no host sync per micro-batch
@@ -163,8 +176,10 @@ def _train(cfg: Config, data_dir: str | Path | None, log: bool, ctx: DistContext
     try:
         while step < t.max_steps:
             lr = lr_at(step, cfg.optim, t.max_steps)
-            for g in optimizer.param_groups:
-                g["lr"] = lr
+            for g, base in zip(optimizer.param_groups, base_lrs, strict=True):
+                # Every group follows the same schedule *shape*, scaled to its own peak. (The
+                # AdamW groups use ``lr`` itself, so plain-AdamW runs are bit-identical to before.)
+                g["lr"] = lr if base == cfg.optim.lr else base * (lr / cfg.optim.lr)
 
             for _ in range(local_accum):
                 x, y = next(loader)
@@ -199,6 +214,7 @@ def _train(cfg: Config, data_dir: str | Path | None, log: bool, ctx: DistContext
                 )  # fmt: skip
                 summary["losses"].append((step, avg))
                 summary["tokens_per_sec"] = row["tokens_per_sec"]
+                tps_rows.append(row["tokens_per_sec"])
                 if log:
                     logger.log(**row)
                     print(f"step {step:6d} | loss {avg:.4f} | lr {lr:.2e} | gnorm {grad_norm:.2f} "
@@ -216,6 +232,8 @@ def _train(cfg: Config, data_dir: str | Path | None, log: bool, ctx: DistContext
 
             if step % t.ckpt_interval == 0:
                 save()
+            if step in snapshot_steps:
+                save(name=f"snap_{step}.pt")
             if t.max_minutes:
                 over = (time.perf_counter() - start_time) / 60 >= t.max_minutes
                 if ctx.active:
@@ -233,7 +251,51 @@ def _train(cfg: Config, data_dir: str | Path | None, log: bool, ctx: DistContext
         step=step, finished=not stopped_early, skipped_steps=scaler.skipped_steps,
         world_size=ctx.world_size,
     )  # fmt: skip
+    if ctx.is_main:
+        _write_result(
+            run_dir, cfg, summary, model.num_parameters(), bytes_per_token,
+            time.perf_counter() - start_time, tps_rows,
+        )  # fmt: skip
     if log:
         print("time budget reached: checkpoint saved, re-run to resume." if stopped_early
               else "training complete.")  # fmt: skip
     return summary
+
+
+def _write_result(
+    run_dir: Path,
+    cfg: Config,
+    summary: dict,
+    n_params: int,
+    bytes_per_token: float,
+    elapsed_s: float,
+    tps_rows: list[float],
+) -> None:
+    """``result.json``: the few numbers a sweep needs, so nobody has to parse metrics.csv.
+
+    The hyper-parameters are not repeated here; they are in ``config.yaml`` next to it. A run
+    that stopped on its time budget is written with ``finished: false`` and is not "done".
+    """
+    val = summary["val"]
+    final = val[-1] if val else None
+    tail = [loss for _, loss in summary["losses"][-5:]]
+    # The first intervals include compile / warm-up; the median ignores that and thermal drift.
+    steady = tps_rows[2:] or tps_rows
+    result = {
+        "run_name": cfg.train.run_name,
+        "finished": summary["finished"],
+        "step": summary["step"],
+        "tokens": summary["step"] * cfg.tokens_per_step,
+        "params": n_params,
+        "bytes_per_token": bytes_per_token,
+        "final_val_loss": final[1] if final else None,
+        "final_val_bpb": final[2] if final else None,
+        "best_val_bpb": min(v[2] for v in val) if val else None,
+        "diverged": bool(final) and not math.isfinite(final[1]),
+        "final_train_loss": sum(tail) / len(tail) if tail else None,
+        "tokens_per_sec": statistics.median(steady) if steady else None,
+        "elapsed_s": elapsed_s,
+        "skipped_steps": summary["skipped_steps"],
+        "val_curve": [list(v) for v in val],
+    }
+    (run_dir / "result.json").write_text(json.dumps(result, indent=1), encoding="utf-8")

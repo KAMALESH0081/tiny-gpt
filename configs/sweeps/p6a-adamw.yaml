@@ -1,0 +1,49 @@
+# Phase 6, stage A: the AdamW baseline of the whole phase.
+#
+# Answers, with one token budget for every run (so the widths are comparable):
+#   1. How big is the noise? The d128 / lr 4e-3 and lr 8e-3 grid points are repeated with 3 more
+#      seeds each (4 runs per point, seeds 1337-1340). A difference between two variants that is not
+#      clearly larger than this seed-to-seed spread is not a result (docs/DECISIONS.md D-015).
+#   2. Which AdamW learning rate is best at width 128, 256 and 384, and how does it move with the
+#      width? (the usual finding: it falls roughly as 1/width, which is why muP exists.) The grid
+#      doubles the rate at each point; the best point is refined by a parabola in log2(lr).
+# Batch 32,768 tokens per step at every width, warmup 3M tokens, WSD with a 20% linear decay.
+# Cost on a T4 (docs/EXPERIMENTS.md): ~4.4 / 8.5 / 12.7 minutes per d128 / d256 / d384 run, two
+# runs at a time. The long runs come first so that the two GPUs finish together.
+#
+# Kaggle (2 x T4, one run per GPU): notebooks/kaggle_sweep/sweep_kaggle.py
+# Check on the laptop:  python scripts/sweep.py configs/sweeps/p6a-adamw.yaml --dry-run \
+#                           --set data.data_dir=D:/tinygpt_data
+# Read the result:      python scripts/sweep_report.py <dir>/p6a-adamw --rows optim.lr \
+#                           --cols model.d_model --optimum optim.lr --by model.d_model
+name: p6a-adamw
+base: configs/proxy.yaml
+common:
+  - optim.name=adamw
+tokens: 50e6          # 1,526 steps
+warmup_tokens: 3e6    # 92 steps
+evals: 5
+runs:
+  - {name: d384-lr0.001, set: [model.d_model=384, model.n_head=6, model.n_kv_head=2, optim.lr=1.0e-03]}
+  - {name: d384-lr0.002, set: [model.d_model=384, model.n_head=6, model.n_kv_head=2, optim.lr=2.0e-03]}
+  - {name: d384-lr0.004, set: [model.d_model=384, model.n_head=6, model.n_kv_head=2, optim.lr=4.0e-03]}
+  - {name: d384-lr0.008, set: [model.d_model=384, model.n_head=6, model.n_kv_head=2, optim.lr=8.0e-03]}
+  - {name: d384-lr0.016, set: [model.d_model=384, model.n_head=6, model.n_kv_head=2, optim.lr=1.6e-02]}
+  - {name: d256-lr0.001, set: [model.d_model=256, model.n_head=4, model.n_kv_head=2, optim.lr=1.0e-03]}
+  - {name: d256-lr0.002, set: [model.d_model=256, model.n_head=4, model.n_kv_head=2, optim.lr=2.0e-03]}
+  - {name: d256-lr0.004, set: [model.d_model=256, model.n_head=4, model.n_kv_head=2, optim.lr=4.0e-03]}
+  - {name: d256-lr0.008, set: [model.d_model=256, model.n_head=4, model.n_kv_head=2, optim.lr=8.0e-03]}
+  - {name: d256-lr0.016, set: [model.d_model=256, model.n_head=4, model.n_kv_head=2, optim.lr=1.6e-02]}
+  - {name: d128-lr0.001, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=1.0e-03]}
+  - {name: d128-lr0.002, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=2.0e-03]}
+  - {name: d128-lr0.004, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=4.0e-03]}
+  - {name: d128-lr0.008, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=8.0e-03]}
+  - {name: d128-lr0.016, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=1.6e-02]}
+  - {name: d128-lr0.032, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=3.2e-02]}
+  # the noise floor
+  - {name: d128-lr0.004-s1338, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=4.0e-03, train.seed=1338]}
+  - {name: d128-lr0.004-s1339, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=4.0e-03, train.seed=1339]}
+  - {name: d128-lr0.004-s1340, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=4.0e-03, train.seed=1340]}
+  - {name: d128-lr0.008-s1338, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=8.0e-03, train.seed=1338]}
+  - {name: d128-lr0.008-s1339, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=8.0e-03, train.seed=1339]}
+  - {name: d128-lr0.008-s1340, set: [model.d_model=128, model.n_head=2, model.n_kv_head=1, optim.lr=8.0e-03, train.seed=1340]}

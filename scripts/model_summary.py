@@ -30,13 +30,17 @@ def main() -> None:
     m = cfg.model
     model = GPT(m)
     groups = {
-        "token embedding (tied head)": model.tok_emb.weight.numel(),
+        "token embedding" + (" (tied head)" if m.tie_embeddings else ""): (
+            model.tok_emb.weight.numel()
+        ),
         "attention": sum(p.numel() for b in model.blocks for p in b.attn.parameters()),
-        "mlp (SwiGLU)": sum(p.numel() for b in model.blocks for p in b.mlp.parameters()),
+        f"mlp ({m.mlp})": sum(p.numel() for b in model.blocks for p in b.mlp.parameters()),
         "norms": sum(
             p.numel() for n, p in model.named_parameters() if "norm" in n and "attn.q" not in n
         ),
     }
+    if not m.tie_embeddings:
+        groups["lm head (untied)"] = model.lm_head.weight.numel()
     total = model.num_parameters()
     print(f"parameters: {total / 1e6:.2f}M  (estimate {m.num_params_estimate() / 1e6:.2f}M)")
     for k, v in groups.items():
