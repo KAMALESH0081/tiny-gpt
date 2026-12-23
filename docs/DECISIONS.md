@@ -556,3 +556,31 @@ slightly after, while the in-distribution value keeps falling: more epochs fit t
 as its own schedule. (2) The held-out ceiling of about 75% valid calls looks limited by the variety of phrasings in the synthetic data, not
 by the rate (all six runs reach 72% to 76%). More phrasings, not more tuning, is the lever; Phase 10's RL on verifiable rewards is the other.
 (3) Evaluation is per turn on gold histories (D-022); how the model does when it must act on its own earlier output is measured in Phase 11.
+
+### D-024: A minimal agent loop and a local server, before Phase 10 (Accepted, 2026-12-23)
+**Context.** After Phase 9 Kamal asked to connect the model to the React chat UI they had built next to this repo (`tiny_gpt_react`, a
+Next.js app on assistant-ui, outside this repository) "before further training, like RL training", to try everything there. The UI already
+defined a protocol: the whole conversation as JSON in, a stream of JSON lines out (`text`, `tool_call`, `tool_result`, `error`), and a
+`TINYGPT_API_URL` hook in its `/api/chat` route. This pulls a small part of Phase 11 forward; Phase 11 keeps the rest.
+
+**Decision.**
+- `src/tinygpt/agent/loop.py`: `Agent.run` writes a turn, runs the call with the real tools (`agent/tools.py`, the code that wrote the
+  training results), appends the call and its result, and writes again, at most 4 calls per message. The first token of a turn is greedy
+  (it decides call or answer), a call is greedy to its end, an answer is sampled at temperature 0.7 with top-k 40 (greedy story writing
+  repeats itself). A wrong-argument call is still run, because the tool answers `error: ...` and the model was trained to explain those; a
+  call that is not valid JSON becomes a visible note. Old exchanges are dropped when the prompt would leave under 300 tokens of room.
+- `src/tinygpt/agent/wire.py`: the UI's conversation format -> template messages. A tool call that has no result (the user pressed stop) is
+  left out, since the template has no place for it.
+- `scripts/serve.py`: standard-library HTTP server, `POST /chat` (NDJSON) and `GET /health`, **localhost only, no authentication**, one
+  request at a time; a closed connection ends the generation. No web framework was added.
+- The UI changes (in `tiny_gpt_react`, not in this repository): `.env.local` with `TINYGPT_API_URL`; `/api/chat` answers "cannot reach the
+  server" inside the chat instead of a bare 500; `/api/status` and a header badge say whether the real model, the mock, or nothing answers;
+  the mock now uses the real tool names and arguments.
+**Verified.** `tests/test_agent_loop.py` (8 tests, scripted model plus a real tiny model); then the real checkpoint end to end through
+the server and through the Next.js proxy: "What is 17 times 23?" -> `calculator` `17 * 23` -> "391"; "Convert 5 miles to kilometers." ->
+`convert` -> "8.047 km"; "What is the capital of France?" -> `search` -> "The capital of France is Paris."; a follow-up reuses the
+earlier result; a conversation that ends with an assistant turn is refused with a 400. A reply takes about a second on the laptop CPU.
+**Not verified.** The browser rendering was not looked at by me (type-check, lint and the HTTP path only), and the "server offline"
+message was not exercised.
+**Risks.** The server trusts localhost: anyone who can reach port 8000 can run the four tools (they are safe: no files, no network, an
+`ast`-walking calculator) and use the CPU. The 19M model is brittle outside its training wordings (D-023): this UI will show that.

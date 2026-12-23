@@ -68,6 +68,16 @@ time): validation **0.533 bits per byte on stories and 1.162 on web text**. It w
 text; unpicked samples are in [docs/learning/08](docs/learning/08-main-pretraining-run.md). Numbers and caveats (one seed; a
 validation-metric bug found and fixed after the run): [EXPERIMENTS](docs/EXPERIMENTS.md).
 
+## Chat with the SFT model (Phase 9)
+The SFT model (valid tool calls 0% -> 100% on wordings it saw, 75% on new ones; [EXPERIMENTS](docs/EXPERIMENTS.md), Phase 9) runs
+behind a small local server, and the sibling folder `tiny_gpt_react` (a Next.js chat UI) talks to it:
+```bash
+python scripts/serve.py          # the SFT checkpoint on http://127.0.0.1:8000, CPU is enough (a reply takes about a second)
+# in ../tiny_gpt_react: cp .env.example .env.local && npm install && npm run dev   -> http://localhost:3000
+```
+The model calls the calculator, unit converter, date and search tools (the server runs them and feeds the results back, at most
+4 rounds per message) and writes plain answers and stories. The server listens on localhost only and has no login.
+
 ## Quickstart
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/cpu   # or a CUDA wheel, see docs/SETUP.md

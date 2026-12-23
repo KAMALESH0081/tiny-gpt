@@ -159,6 +159,8 @@ Run on 2026-12-23 (D-019 to D-023): the Phase 8 base model fine-tuned on `sft16k
 ### Phase 11: Inference & agent ⬜
 - [ ] Batched KV-cache generation, streaming CLI chat
 - [ ] Agent loop: generate → parse `<|tool_call|>{json}` → run tool → `<|tool_result|>` → continue (≤ 4 rounds)
+      (a minimal version already exists, `agent/loop.py`, built at Kamal's request for the web UI; D-024. Phase 11 adds the CLI,
+      batching, stopping rules and the evaluation of whole conversations.)
 - [ ] Own int8 weight-only quantization (per-channel scales); quality vs speed table
 - [ ] Small web demo (Gradio or a static page plus a tiny server; hosting decided later)
 
