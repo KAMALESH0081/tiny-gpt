@@ -1,9 +1,9 @@
-"""Kaggle launcher for the Phase 6 sweeps: one training run per GPU, two at a time.
+"""Kaggle launcher for sweeps (Phase 6) and the MoE pilot (Phase 7): one training run per GPU.
 
 Runs as a Kaggle *script kernel* with internet OFF. Inputs (private datasets of this account):
   kamal2026/tinygpt-code         source code + configs (no pip install needed)
   kamal2026/tinygpt-tinystories  tokenized shards + meta.json   (the 16k-vocab data)
-  kamal2026/tinygpt-vocab-ablation  (optional) the 8k / 32k-vocab shards of the tokenizer ablation
+  (the 8k / 32k-vocab shards of the Phase 6 tokenizer ablation are attached only for that sweep)
 Every sweep spec in SWEEPS runs through scripts/sweep.py with ``--gpus 0,1``: each run is its own
 process pinned to one GPU, so two *different* runs train at the same time. That is how a 4-19M
 model uses two T4s well (data parallel would spend its time in the all-reduce, D-012).
@@ -34,11 +34,12 @@ WORK = os.environ.get("KAGGLE_WORKING_DIR", "/kaggle/working")
 DATA_ROOT = os.environ.get("SWEEP_DATA_ROOT", "/tmp/data")
 DRY_RUN = os.environ.get("SWEEP_DRY_RUN") == "1"
 SWEEPS = [  # spec files, relative to the code dataset root (p6c2 branches off p6c1: keep order)
-    "configs/sweeps/p6d2-confirm-19m.yaml",
-    "configs/sweeps/p6d1-tokenizer.yaml",
+    "configs/sweeps/p7a-moe-pilot.yaml",
 ]
-MAX_MINUTES = 95  # start no new run after this many minutes into the session (all sweeps share it)
-RUN_TIMEOUT_MINUTES = 40  # kill a run that hangs
+MAX_MINUTES = 100  # start no new run after this many minutes into the session (all sweeps share it)
+# Kill a run that hangs. The MoE pilot needs about 30-40 minutes per run (57.9k tok/s measured on
+# one T4 at 100M tokens, plus compile, evaluation and the second process on the machine).
+RUN_TIMEOUT_MINUTES = 70
 COMMON_SET = ["train.compile=true"]  # applied to every run of every sweep
 T0 = time.time()
 

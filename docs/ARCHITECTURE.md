@@ -15,13 +15,14 @@ tiny-gpt/
 │   ├── debug_cpu.yaml         tiny model for tests/laptop
 │   ├── kaggle_t4x2.yaml       torch.compile + 2-GPU data parallel (fastest setup, Phase 5)
 │   ├── proxy.yaml             3.7M-parameter proxy model for sweeps (Phase 6)
+│   ├── main.yaml              the Phase 8 main pre-training run (Muon + AdamW, WSD, TinyStories + FineWeb-Edu mix)
 │   └── sweeps/                one file per experiment: base config + grid + token budget (Phases 6–7)
 │
 ├── src/tinygpt/               the library: importable, tested, no side effects on import
 │   ├── config.py              typed config dataclasses + YAML loader
 │   ├── tokenizer/             byte-level BPE (train, encode, decode, special tokens)
-│   ├── data/                  download, clean, dedup, tokenize → shards, loaders
-│   ├── model/                 layers (norm, rope, attention, mlp, moe, mla), chunked loss, GPT
+│   ├── data/                  download, clean, dedup, tokenize → shards, mixes of several sources, loaders
+│   ├── model/                 layers (norm, rope, attention, mlp, moe), chunked loss, GPT
 │   ├── optim/                 AdamW, Muon (+ Newton–Schulz), hybrid builder, LR schedules, loss scaler
 │   ├── training/              trainer, checkpointing, DDP, AMP, logging
 │   ├── posttrain/             chat template, SFT, DPO, GRPO

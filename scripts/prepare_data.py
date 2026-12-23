@@ -26,6 +26,9 @@ def main() -> None:
     p.add_argument("--tokenizer", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--workers", type=int, default=4)
+    p.add_argument(
+        "--batch-docs", type=int, default=2000, help="documents per worker task (less = less RAM)"
+    )
     p.add_argument("--shard-tokens", type=int, default=100_000_000)
     p.add_argument("--val-permille", type=int, default=5, help="validation share in 1/1000 docs")
     p.add_argument("--near-dedup", action="store_true")
@@ -49,6 +52,7 @@ def main() -> None:
         shard_tokens=args.shard_tokens,
         val_permille=args.val_permille,
         num_workers=args.workers,
+        batch_docs=args.batch_docs,
         extra_meta={
             "clean": {"seen": stats.seen, "kept": stats.kept, "dropped": dict(stats.dropped)}
         },

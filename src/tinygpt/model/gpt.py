@@ -3,14 +3,15 @@
     tokens → embedding → [ x + Attn(RMSNorm(x)) ; x + MLP(RMSNorm(x)) ] × n_layer
            → RMSNorm → LM head (tied with the embedding) → (soft-capped) logits
 
-The MLP is SwiGLU by default (ReLU² optional). Every feature is a ModelConfig flag so later
-phases can ablate it; MLA, MoE and MTP slot into Attention / the MLP position / the head without
-changing this skeleton.
+The MLP is SwiGLU by default (ReLU² or a mixture of experts, model/moe.py, optional). Every
+feature is a ModelConfig flag so later phases can ablate it; MLA and MTP would slot into Attention
+and the head without changing this skeleton.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
@@ -22,6 +23,7 @@ from tinygpt.model.attention import Attention
 from tinygpt.model.kv_cache import KVCache
 from tinygpt.model.loss import chunked_cross_entropy, softcap_logits
 from tinygpt.model.mlp import make_mlp
+from tinygpt.model.moe import MoE
 from tinygpt.model.norm import RMSNorm
 from tinygpt.model.rope import RotaryEmbedding
 
@@ -64,7 +66,8 @@ class GPT(nn.Module):
         # variance from growing with depth at initialization.
         res_std = std / math.sqrt(2 * self.cfg.n_layer)
         for name, p in self.named_parameters():
-            if name.endswith(("attn.wo.weight", "mlp.w_down.weight")):
+            # (w_down is the MLP's output projection; an MoE block has one per expert + the shared)
+            if name.endswith(("attn.wo.weight", "w_down.weight")):
                 nn.init.normal_(p, mean=0.0, std=res_std)
         if self.cfg.head_zero_init:  # (config guarantees the head is untied)
             nn.init.zeros_(self.lm_head.weight)  # all first logits are 0: loss starts at ln(V)
@@ -72,6 +75,40 @@ class GPT(nn.Module):
     def num_parameters(self) -> int:
         """Total parameters, counting a tied embedding/head matrix once."""
         return sum(p.numel() for p in self.parameters())
+
+    def moe_layers(self) -> list[MoE]:
+        return [b.mlp for b in self.blocks if isinstance(b.mlp, MoE)]
+
+    def num_active_parameters(self) -> int:
+        """Parameters one token uses: all of them minus the routed experts it is not sent to
+        (the router and the shared expert count; equal to ``num_parameters()`` when dense)."""
+        total = self.num_parameters()
+        for moe in self.moe_layers():
+            per_expert = sum(p.numel() for p in moe.experts[0].parameters())
+            total -= (moe.n_routed - moe.top_k) * per_expert
+        return total
+
+    @torch.no_grad()
+    def balance_moe(self, all_reduce: Callable[[torch.Tensor], None] | None = None):
+        """One load-balancing step for every MoE layer; call it after each optimizer step.
+
+        Takes the per-expert loads counted by the forward passes since the last call, sums them
+        over the data-parallel ranks (``all_reduce``: sums a tensor over the ranks in place; every
+        rank must apply the same update or the replicas would route differently), moves each
+        layer's routing bias and resets the counters. Returns the (layers, experts + 1) counts,
+        the last column being the dropped assignments, for logging; None without MoE layers.
+        """
+        moes = self.moe_layers()
+        if not moes:
+            return None
+        stats = torch.stack([torch.cat([m.load, m.dropped.reshape(1)]) for m in moes])
+        if all_reduce is not None:
+            all_reduce(stats)
+        for m, row in zip(moes, stats, strict=True):
+            m.update_bias(row[:-1])
+            m.load.zero_()
+            m.dropped.zero_()
+        return stats
 
     def new_cache(self, batch_size: int, dtype: torch.dtype | None = None) -> KVCache:
         c = self.cfg

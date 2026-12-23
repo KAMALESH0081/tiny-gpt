@@ -2,13 +2,17 @@
 
 Which parameter gets which optimizer (D-014):
     hidden weight matrices (attention q/k/v/o, MLP gate/up/down)  -> Muon
+        (a mixture of experts: the gate/up/down of every expert and of the shared expert too)
     token embedding (and the LM head, tied or not)                -> AdamW, weight-decayed
+    the MoE router (a skinny n_experts x d matrix)                -> AdamW, weight-decayed
     1-D tensors (RMSNorm gains, QK-Norm gains)                    -> AdamW, no weight decay
 
 Why the embedding and head stay on AdamW: Muon orthogonalizes the update of a map that sees dense
 activations. An embedding row is only touched when its token appears (a sparse, one-hot input),
 and the head turns features into scores over a vocabulary of very uneven frequencies; the
-Muon authors keep both on Adam, and so do we.
+Muon authors keep both on Adam, and so do we. The router is on AdamW for a similar reason: it
+makes a hard choice between a few experts, and orthogonalizing would push every expert's score
+direction to be updated equally hard whatever its gradient says (D-017; not ablated).
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from tinygpt.optim.adamw import AdamW, split_decay_groups
 from tinygpt.optim.muon import NS_DTYPES, Muon
 
 ADAM_ONLY_PREFIXES = ("tok_emb", "lm_head")
+ADAM_ONLY_SUFFIXES = ("mlp.router.weight",)
 
 
 def partition_params(
@@ -32,7 +37,9 @@ def partition_params(
     for name, p in model.named_parameters():  # a tied head appears once, as tok_emb.weight
         if not p.requires_grad:
             continue
-        if p.ndim == 2 and not name.startswith(ADAM_ONLY_PREFIXES):
+        if p.ndim == 2 and not (
+            name.startswith(ADAM_ONLY_PREFIXES) or name.endswith(ADAM_ONLY_SUFFIXES)
+        ):
             muon.append(p)
         elif p.ndim >= 2:
             adam_decay.append(p)

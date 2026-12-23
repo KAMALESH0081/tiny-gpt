@@ -46,8 +46,22 @@ class ModelConfig:
     # None → 8/3·d_model for SwiGLU or 4·d_model for ReLU², rounded to 64. Both give the same
     # parameter count (3 matrices of 8/3·d == 2 matrices of 4·d), so the MLP choice is a fair
     # ablation.
+    # For mlp="moe" it is only a label: the width of the hidden layer one token runs through
+    # (shared expert + top_k routed experts), so it equals the dense model's it is compared with.
     ffn_dim: int | None = None
-    mlp: Literal["swiglu", "relu2"] = "swiglu"  # relu2 = squared ReLU (Primer, So et al., 2021)
+    # relu2 = squared ReLU (Primer, So et al., 2021); moe = mixture of experts (Phase 7, below)
+    mlp: Literal["swiglu", "relu2", "moe"] = "swiglu"
+    # ---- Mixture of experts (DeepSeekMoE, Dai et al. 2024), only read when mlp == "moe" ---------
+    moe_n_routed: int = 16  # routed experts per layer: small SwiGLUs, each token uses top_k of them
+    moe_top_k: int = 6
+    moe_expert_dim: int = 128  # hidden width of one routed expert
+    moe_shared_dim: int = 256  # hidden width of the always-on shared expert (0 = none)
+    # Slots per expert = capacity_factor * (tokens * top_k / n_routed): fixed shapes for
+    # torch.compile. Training only: evaluation and decoding never drop a token (Switch Transformer,
+    # Fedus et al., 2021).
+    moe_capacity_factor: float = 1.25
+    # Step of the router bias that balances the experts' loads (DeepSeek-V3: 0.001); 0 = off.
+    moe_bias_rate: float = 0.001
     rope_theta: float = 10_000.0  # RoPE base frequency (Su et al., 2021)
     qk_norm: bool = True  # RMSNorm on q and k: stabilises attention logits, helps in fp16
     tie_embeddings: bool = True  # share token embedding and LM head (Press & Wolf, 2017)
@@ -72,8 +86,21 @@ class ModelConfig:
 
     def __post_init__(self) -> None:
         if self.ffn_dim is None:
-            hidden = 8 * self.d_model / 3 if self.mlp == "swiglu" else 4 * self.d_model
-            self.ffn_dim = _round_up(int(hidden), 64)
+            if self.mlp == "moe":
+                hidden = self.moe_shared_dim + self.moe_top_k * self.moe_expert_dim
+                self.ffn_dim = hidden
+            else:
+                hidden = 8 * self.d_model / 3 if self.mlp == "swiglu" else 4 * self.d_model
+                self.ffn_dim = _round_up(int(hidden), 64)
+        if self.mlp == "moe":
+            _check(
+                1 <= self.moe_top_k <= self.moe_n_routed,
+                "model.moe_top_k must be between 1 and model.moe_n_routed",
+            )
+            _check(self.moe_expert_dim > 0, "model.moe_expert_dim must be > 0")
+            _check(self.moe_shared_dim >= 0, "model.moe_shared_dim must be >= 0 (0 = no shared)")
+            _check(self.moe_capacity_factor > 0, "model.moe_capacity_factor must be > 0")
+            _check(self.moe_bias_rate >= 0, "model.moe_bias_rate must be >= 0 (0 = off)")
         _check(self.d_model % self.n_head == 0, "model.d_model must be divisible by model.n_head")
         _check(self.logit_softcap >= 0, "model.logit_softcap must be >= 0 (0 = off)")
         _check(
@@ -101,12 +128,26 @@ class ModelConfig:
         in Phase 3 tests). Handy for sizing a config before writing any model code."""
         d, hd = self.d_model, self.head_dim
         attn = d * (self.n_head * hd) * 2 + d * (self.n_kv_head * hd) * 2  # q,o + k,v
-        mlp = (3 if self.mlp == "swiglu" else 2) * d * self.ffn_dim  # gate+up+down, or up+down
+        if self.mlp == "moe":  # router + routed experts + shared expert, each expert a SwiGLU
+            mlp = d * self.moe_n_routed + 3 * d * (
+                self.moe_n_routed * self.moe_expert_dim + self.moe_shared_dim
+            )
+        else:
+            mlp = (3 if self.mlp == "swiglu" else 2) * d * self.ffn_dim  # gate+up+down, or up+down
         norms = 2 * d + (2 * hd if self.qk_norm else 0)
         per_layer = attn + mlp + norms
         embed = self.vocab_size * d
         head = 0 if self.tie_embeddings else self.vocab_size * d
         return embed + self.n_layer * per_layer + d + head  # + final norm
+
+    def num_active_params_estimate(self) -> int:
+        """Parameters one token actually uses: the whole model minus the routed experts it skips.
+        Equal to ``num_params_estimate()`` for a dense model."""
+        total = self.num_params_estimate()
+        if self.mlp == "moe":
+            idle = self.moe_n_routed - self.moe_top_k
+            total -= self.n_layer * idle * 3 * self.d_model * self.moe_expert_dim
+        return total
 
 
 @dataclass

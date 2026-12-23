@@ -5,6 +5,7 @@ One optimizer step =
     [data parallel: sum the gradients over all GPUs, one all-reduce]
     unscale + clip gradients (skip the step if fp16 overflowed) → LR schedule → optimizer step
     (AdamW, or Muon for the hidden matrices + AdamW for the rest: Phase 6)
+    [mixture of experts: one load-balancing bias step per MoE layer, Phase 7]
 
 Data parallel (Phase 5, docs/DECISIONS.md D-012): launched with torchrun, each rank runs
 grad_accum_steps / world_size micro-batches of the SAME global batch, so the optimization is
@@ -29,17 +30,19 @@ import torch
 from tinygpt.config import Config, save_config
 from tinygpt.data.loader import PrefetchLoader, TokenShards
 from tinygpt.model import GPT
+from tinygpt.model.moe import summarize_stats
 from tinygpt.optim import LossScaler, build_optimizer, lr_at
 from tinygpt.training.checkpoint import (
     find_resume_checkpoint,
     load_checkpoint,
     save_checkpoint,
 )
-from tinygpt.training.logger import MetricsLogger
+from tinygpt.training.logger import MOE_FIELDS, MetricsLogger
 from tinygpt.utils.device import maybe_compile, resolve_device
 from tinygpt.utils.dist import (
     DistContext,
     all_reduce_grads,
+    all_reduce_inplace,
     all_reduce_sum,
     any_rank,
     broadcast_parameters,
@@ -107,6 +110,20 @@ def _train(cfg: Config, data_dir: str | Path | None, log: bool, ctx: DistContext
             f"but model.vocab_size={m.vocab_size}"
         )
     bytes_per_token = train_shards.meta["bytes_per_token"]
+    # A mixed dataset (scripts/mix_shards.py) also carries one validation set per source, so the
+    # log shows how each source is learned: bits per byte of stories and of web text differ a lot.
+    source_vals = {
+        name: (
+            TokenShards(train_shards.data_dir, f"val_{name}"),
+            train_shards.meta[f"val_{name}"]["bytes_per_token"],
+        )
+        for name in train_shards.meta.get("val_sets", [])
+    }
+    # The headline number of a mix weighs each source by the BYTES of its full validation set.
+    val_tokens = {n: train_shards.meta[f"val_{n}"]["tokens"] for n in source_vals}
+    val_bytes = {n: val_tokens[n] * source_vals[n][1] for n in source_vals}
+    val_bytes_total = sum(val_bytes.values())
+    val_bytes_per_token = val_bytes_total / max(sum(val_tokens.values()), 1)  # of the whole union
 
     model = GPT(m).to(device)
     optimizer = build_optimizer(model, cfg.optim)
@@ -138,11 +155,14 @@ def _train(cfg: Config, data_dir: str | Path | None, log: bool, ctx: DistContext
         start_step=step * t.grad_accum_steps + ctx.rank,  # rank r takes batches r, r+W, r+2W, ...
         stride=ctx.world_size,
     )
-    logger = MetricsLogger(run_dir) if log else None
+    is_moe = bool(model.moe_layers())
+    extra_fields = (MOE_FIELDS if is_moe else []) + [f"val_bpb_{n}" for n in source_vals]
+    logger = MetricsLogger(run_dir, extra_fields=extra_fields) if log else None
     tokens_per_step = cfg.tokens_per_step
     if log:
         n = model.num_parameters()
-        print(f"model {n / 1e6:.2f}M params | {info.name} x{ctx.world_size} "
+        active = f" ({model.num_active_parameters() / 1e6:.2f}M active)" if is_moe else ""
+        print(f"model {n / 1e6:.2f}M params{active} | {info.name} x{ctx.world_size} "
               f"| precision={info.precision} | {tokens_per_step:,} tokens/step "
               f"| steps {step}->{t.max_steps}")  # fmt: skip
 
@@ -170,6 +190,7 @@ def _train(cfg: Config, data_dir: str | Path | None, log: bool, ctx: DistContext
     model.train()
     start_time, t_log, tok_log = time.perf_counter(), time.perf_counter(), 0
     loss_acc, loss_n = 0.0, 0  # loss_acc stays on the device: no host sync per micro-batch
+    moe_acc = None  # MoE expert counts summed over the logging interval (also on the device)
     amp_dtype = info.amp_dtype
     stopped_early = False
 
@@ -198,6 +219,9 @@ def _train(cfg: Config, data_dir: str | Path | None, log: bool, ctx: DistContext
             if ok:
                 optimizer.step()
             optimizer.zero_grad(set_to_none=True)
+            if is_moe:  # load balancing: a bias step per layer, no gradient involved (D-017)
+                counts = model.balance_moe(all_reduce_inplace if ctx.active else None)
+                moe_acc = counts if moe_acc is None else moe_acc + counts
             step += 1
             tok_log += tokens_per_step
 
@@ -212,23 +236,44 @@ def _train(cfg: Config, data_dir: str | Path | None, log: bool, ctx: DistContext
                     loss_scale=scaler.scale, skipped=scaler.skipped_steps,
                     elapsed_s=now - start_time,
                 )  # fmt: skip
+                moe_note = ""
+                if is_moe:
+                    row["moe_max_load"], row["moe_drop"] = summarize_stats(moe_acc)
+                    summary["moe"] = (row["moe_max_load"], row["moe_drop"])
+                    moe_note = (f" | max load {row['moe_max_load']:.2f}x "
+                                f"| dropped {100 * row['moe_drop']:.2f}%")  # fmt: skip
+                    moe_acc = None
                 summary["losses"].append((step, avg))
                 summary["tokens_per_sec"] = row["tokens_per_sec"]
                 tps_rows.append(row["tokens_per_sec"])
                 if log:
                     logger.log(**row)
                     print(f"step {step:6d} | loss {avg:.4f} | lr {lr:.2e} | gnorm {grad_norm:.2f} "
-                          f"| {row['tokens_per_sec']:,.0f} tok/s")  # fmt: skip
+                          f"| {row['tokens_per_sec']:,.0f} tok/s{moe_note}")  # fmt: skip
                 loss_acc, loss_n, t_log, tok_log = 0.0, 0, now, 0
 
             if step % t.eval_interval == 0 or step == t.max_steps:
-                vl = evaluate(model, val_shards, cfg, device, amp_dtype)
-                bpb = vl / math.log(2) / bytes_per_token  # nats/token → bits/byte
+                by_source = {  # bits per byte on each source's own validation set (a mix only)
+                    name: evaluate(model, vs, cfg, device, amp_dtype) / math.log(2) / bpt
+                    for name, (vs, bpt) in source_vals.items()
+                }
+                if by_source:
+                    # NOT one pass over the union set: evaluate() reads it front to back, so the
+                    # first source would fill all eval_steps batches and the others never be seen.
+                    bpb = sum(val_bytes[n] * b for n, b in by_source.items()) / val_bytes_total
+                    vl = bpb * math.log(2) * val_bytes_per_token  # bits/byte → nats/token
+                else:
+                    vl = evaluate(model, val_shards, cfg, device, amp_dtype)
+                    bpb = vl / math.log(2) / bytes_per_token  # nats/token → bits/byte
                 summary["val"].append((step, vl, bpb))
+                for name, v in by_source.items():
+                    summary.setdefault("val_sources", {}).setdefault(name, []).append((step, v))
                 if log:
                     logger.log(step=step, tokens_seen=step * tokens_per_step, val_loss=vl,
-                               val_bpb=bpb, elapsed_s=time.perf_counter() - start_time)  # fmt: skip
-                    print(f"  >> val loss {vl:.4f} | val bpb {bpb:.4f}")
+                               val_bpb=bpb, elapsed_s=time.perf_counter() - start_time,
+                               **{f"val_bpb_{n}": v for n, v in by_source.items()})  # fmt: skip
+                    per_source = "".join(f" | {n} {v:.4f}" for n, v in by_source.items())
+                    print(f"  >> val loss {vl:.4f} | val bpb {bpb:.4f}{per_source}")
 
             if step % t.ckpt_interval == 0:
                 save()
@@ -249,7 +294,7 @@ def _train(cfg: Config, data_dir: str | Path | None, log: bool, ctx: DistContext
         logger.close()
     summary.update(
         step=step, finished=not stopped_early, skipped_steps=scaler.skipped_steps,
-        world_size=ctx.world_size,
+        world_size=ctx.world_size, active_params=model.num_active_parameters(),
     )  # fmt: skip
     if ctx.is_main:
         _write_result(
@@ -287,6 +332,7 @@ def _write_result(
         "step": summary["step"],
         "tokens": summary["step"] * cfg.tokens_per_step,
         "params": n_params,
+        "active_params": summary["active_params"],  # = params unless a mixture of experts
         "bytes_per_token": bytes_per_token,
         "final_val_loss": final[1] if final else None,
         "final_val_bpb": final[2] if final else None,
@@ -298,4 +344,10 @@ def _write_result(
         "skipped_steps": summary["skipped_steps"],
         "val_curve": [list(v) for v in val],
     }
+    if "moe" in summary:  # busiest expert's load / ideal and dropped share, last logging interval
+        result["moe_max_load"], result["moe_drop"] = summary["moe"]
+    if "val_sources" in summary:  # bits per byte on each source's own validation set (mixed data)
+        result["val_bpb_sources"] = {
+            n: [list(v) for v in c] for n, c in summary["val_sources"].items()
+        }
     (run_dir / "result.json").write_text(json.dumps(result, indent=1), encoding="utf-8")

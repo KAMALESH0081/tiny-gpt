@@ -22,6 +22,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "ruff>=0.6"]
 demo = ["gradio>=5.0"]
+data = ["pyarrow>=15"]  # only to READ raw .parquet files such as FineWeb-Edu (D-005)
+plots = ["matplotlib>=3.8"]  # only to draw run figures (scripts/plot_run.py)
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tinygpt"]

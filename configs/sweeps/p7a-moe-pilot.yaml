@@ -1,0 +1,45 @@
+# Phase 7 pilot: does a mixture of experts beat the dense 19M model on the same tokens?
+#
+# The two dense runs it is compared with are stage D2 of Phase 6 (p6d2-confirm, muon-s1337 / muon-s1338): width 384,
+# 8 layers, 100M tokens, Muon lr 0.007 with fp16 Newton-Schulz, AdamW lr 2e-3 for the embedding and norm gains,
+# 32,768 tokens per step, warmup 92 steps, WSD with a 20% linear decay. Validation bits per byte 0.5352 for both seeds,
+# 21.4 and 23.9 minutes, 77.8k and 69.7k tokens/s. Everything below is that setup, with only the MLP replaced:
+#   dense:  one SwiGLU, hidden width 1024                          (18.9M parameters, all of them active)
+#   MoE:    1 shared SwiGLU (width 256) + 16 routed SwiGLUs (width 128), 6 chosen per token
+#           -> the same 1024 hidden units per token (256 + 6 x 128), 30.7M parameters of which 18.9M are active
+# The router bias balances the experts without a loss term (DeepSeek-V3); capacity factor 1.25; the router is on
+# AdamW, every expert matrix on Muon (the recipe is NOT re-tuned for the MoE: this is one comparison, no sweep).
+# One difference to D2, forced by memory: 16 x 2 sequences per step instead of 32 x 1 (same 32,768 tokens and the same
+# optimization; the dispatch buffers of the 16 experts roughly double the activation memory). Measured on the dense
+# model, the micro-batch changes the speed by a few percent at most (EXPERIMENTS.md, Phase 5).
+# Decision rule (fixed before the run): the MoE goes into the main pre-training only if its validation bpb beats the
+# dense 0.5352 by more than the noise (about 0.006), after counting any slowdown (an equal-time slope of 0.036-0.038
+# bpb per doubling of tokens).
+#
+# Read it: python scripts/sweep_report.py <dir>/p7a-moe-pilot --sort
+name: p7a-moe-pilot
+base: configs/proxy.yaml
+common:
+  - model.d_model=384
+  - model.n_head=6
+  - model.n_kv_head=2
+  - model.mlp=moe
+  - model.moe_n_routed=16
+  - model.moe_top_k=6
+  - model.moe_expert_dim=128
+  - model.moe_shared_dim=256
+  - model.moe_capacity_factor=1.25
+  - model.moe_bias_rate=0.001
+  - optim.name=muon
+  - optim.foreach=true
+  - optim.muon_lr=0.007
+  - optim.muon_ns_dtype=fp16
+  - optim.lr=0.002
+  - optim.warmup_steps=92
+  - train.max_steps=3052        # 100M tokens
+  - train.eval_interval=610
+  - train.micro_batch_size=16
+  - train.grad_accum_steps=2
+runs:
+  - {name: moe-s1337, set: [train.seed=1337]}
+  - {name: moe-s1338, set: [train.seed=1338]}

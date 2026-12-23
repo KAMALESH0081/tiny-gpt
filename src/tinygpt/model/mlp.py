@@ -46,6 +46,10 @@ class ReLU2MLP(nn.Module):
 
 def make_mlp(cfg: ModelConfig) -> nn.Module:
     """The feed-forward block selected by ``cfg.mlp``."""
+    if cfg.mlp == "moe":
+        from tinygpt.model.moe import MoE  # imported here: moe.py itself builds on SwiGLU
+
+        return MoE(cfg)
     if cfg.mlp == "relu2":
         return ReLU2MLP(cfg.d_model, cfg.ffn_dim)
     return SwiGLU(cfg.d_model, cfg.ffn_dim)

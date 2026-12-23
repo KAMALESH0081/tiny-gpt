@@ -1,15 +1,17 @@
 """Kaggle launcher: wires paths, then runs scripts/train.py with one process per GPU.
 
 Runs as a Kaggle *script kernel* with internet OFF. Inputs (private datasets of this account):
-  kamal2026/tinygpt-code         source code + configs + tokenizer (no pip install needed)
-  kamal2026/tinygpt-tinystories  tokenized shards + meta.json
+  kamal2026/tinygpt-code     source code + configs (no pip install needed)
+  kamal2026/tinygpt-mix16k   the Phase 8 data: TinyStories + FineWeb-Edu shards + meta.json
+                             (+ the tokenizer that made them)
 With 2 GPUs it starts ``torch.distributed.run`` (data parallel, see docs/DECISIONS.md D-012); the
 global batch is the same on any GPU count, so a checkpoint resumes on one or two GPUs alike.
-Resume: attach a previous run's output as an input (kernel_sources in kernel-metadata.json); the
+Resume: attach a previous session's output as an input (kernel_sources in kernel-metadata.json); the
 run's ``last.pt`` found under /kaggle/input is copied into /kaggle/working/runs and used.
 
-Edit RUN_NAME / OVERRIDES below (or the config) to change the run. Free sessions are limited, so the
-run stops itself after train.max_minutes with a checkpoint, and the next session continues it.
+The run itself is described by CONFIG (configs/main.yaml); only the per-session time budget is set
+here. Free sessions are limited, so the run stops itself after MAX_MINUTES with a checkpoint, and
+the next push continues it. Edit MAX_MINUTES before every push.
 """
 
 import glob
@@ -19,17 +21,17 @@ import subprocess
 import sys
 
 INPUT, WORK = "/kaggle/input", "/kaggle/working"
-RUN_NAME = "ddp-smoke"
+RUN_NAME = "main"
+CONFIG = "configs/main.yaml"
+DATASET = "mix16k"  # `data.dataset`; the Kaggle dataset folder is tinygpt-<DATASET>
+# Training minutes of THIS session (graceful stop with a checkpoint; compile counts, the ~2 minutes
+# of start-up and data copy do not). Session 1 was a 20-minute check of the first 2,289 steps; the
+# rest of the run needs about 106 minutes at the 140k tokens/s it measured, so 150 is a ceiling.
+MAX_MINUTES = 150
 OVERRIDES = [
     f"train.run_name={RUN_NAME}",
     "train.out_dir=/kaggle/working/runs",
-    "train.max_steps=250",
-    "train.max_minutes=20",  # graceful stop with a checkpoint; push again to resume
-    "train.eval_interval=250",
-    "train.ckpt_interval=125",
-    "train.log_interval=10",
-    "train.compile=true",
-    "optim.decay_frac=0.0",  # keep lr at its plateau so step 250 compares with the first real run
+    f"train.max_minutes={MAX_MINUTES}",
 ]
 
 
@@ -41,10 +43,10 @@ def find_one(pattern: str) -> str:
 
 
 code_root = os.path.dirname(find_one("pyproject.toml"))
-input_data_dir = os.path.dirname(find_one("meta.json"))
+input_data_dir = os.path.dirname(find_one(f"tinygpt-{DATASET}/meta.json"))
 # Memory-mapped shards read cold from the input mount are slow (4k -> 29k tok/s in the first smoke
 # run): copy them to local disk once, before any training process starts.
-data_dir = "/tmp/tinystories"
+data_dir = f"/tmp/{DATASET}"
 if not os.path.exists(data_dir):
     shutil.copytree(input_data_dir, data_dir)
 print("code:", code_root, "| data:", data_dir, flush=True)
@@ -65,8 +67,8 @@ if n_gpu == 0:
 print("gpus:", n_gpu, torch.cuda.get_device_name(0), flush=True)
 
 train_py = os.path.join(code_root, "scripts", "train.py")
-config = os.path.join(code_root, "configs", "base.yaml")
-args = [train_py, config, *OVERRIDES, "data.data_dir=/tmp", "data.dataset=tinystories"]
+config = os.path.join(code_root, CONFIG)
+args = [train_py, config, *OVERRIDES, "data.data_dir=/tmp", f"data.dataset={DATASET}"]
 if n_gpu > 1:
     cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone"]
     cmd += [f"--nproc_per_node={n_gpu}", *args]
@@ -76,6 +78,7 @@ env = {
     **os.environ,
     "PYTHONPATH": os.path.join(code_root, "src"),
     "PYTHONDONTWRITEBYTECODE": "1",
+    "PYTHONUNBUFFERED": "1",
 }
 print("running:", " ".join(cmd), flush=True)
 sys.exit(subprocess.run(cmd, env=env).returncode)

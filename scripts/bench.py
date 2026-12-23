@@ -33,6 +33,7 @@ from tinygpt.utils.device import maybe_compile, resolve_device
 from tinygpt.utils.dist import (
     DistContext,
     all_reduce_grads,
+    all_reduce_inplace,
     broadcast_parameters,
     init_distributed,
     local_device,
@@ -60,6 +61,7 @@ def _bench(cfg: Config, steps: int, warmup: int, profile: bool, dctx: DistContex
         torch.cuda.reset_peak_memory_stats()
     try:
         model = GPT(m).to(device)
+        is_moe = bool(model.moe_layers())
         if dctx.active:
             broadcast_parameters(model)
         opt = build_optimizer(model, cfg.optim)  # AdamW, or Muon + AdamW with optim.name=muon
@@ -106,6 +108,8 @@ def _bench(cfg: Config, steps: int, warmup: int, profile: bool, dctx: DistContex
             if ok:
                 opt.step()
             opt.zero_grad(set_to_none=True)
+            if is_moe:  # the trainer's load-balancing bias step, counted with the optimizer
+                model.balance_moe(all_reduce_inplace if dctx.active else None)
             if timed:
                 _sync(device)
                 phase["optimizer"] += time.perf_counter() - t3

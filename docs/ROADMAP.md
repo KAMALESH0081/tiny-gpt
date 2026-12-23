@@ -100,19 +100,37 @@ Tiny proxy model (~2–5M) for sweeps, then confirm on the 19M model. Fixed-toke
 - **Learn:** why Muon orthogonalizes the update, what a noise floor is and why it comes before any ablation, what the critical batch size and WSD branching buy. Study note: docs/learning/06-optimizer-and-recipe.md.
 - **Result:** the recipe (Muon lr 0.007 + AdamW for embeddings/norms, fp16 Newton–Schulz, WSD decay ≥ 20%, 32k-token steps at a 50M-token budget, no tricks) tuned on a 3.7M proxy and confirmed on the 19M model. 114 runs, 6.54 hours of Kaggle session time (cap 7). Caveat: TinyStories only, so Phase 8 re-checks the rate, batch and vocabulary on its own mix.
 
-### Phase 7: Architecture variants ⬜
-Each is a config flag with its own tests; compared at equal active params and equal tokens.
-- [ ] **MLA** (DeepSeek-V2): low-rank KV compression with decoupled RoPE; measure KV-cache size
-- [ ] **DeepSeekMoE**: fine-grained routed experts + shared expert, top-k routing,
-      aux-loss-free load balancing (bias update), router z-loss, expert-load logging
-- [ ] **MTP** (DeepSeek-V3): multi-token prediction auxiliary head
-- [ ] Sliding-window attention layers (local/global interleave)
-- **Deliverable:** ablation table #2 (architecture). Honest note: at ~20M params, small or no gains are a valid result.
+### Phase 7: Architecture variants ✅ (cut to one variant, the mixture of experts)
+Cut on 2026-12-23 (D-017): one architecture, one pilot comparison against the dense model, and a study note for the other three.
+- [x] **DeepSeekMoE** (`model.mlp=moe`): 1 shared expert + 16 fine-grained routed experts, top 6 (30.73M parameters, 18.93M active),
+      sigmoid router, **aux-loss-free load balancing** (bias update), capacity-based static-shape dispatch (dropless at evaluation and decoding),
+      expert-load logging; 8 CPU tests and 2 GPU tests. The router z-loss was skipped (D-017)
+- [x] Pilot on Kaggle: 2 seeds at 100M tokens against the dense stage-D2 runs (rule fixed before the run): **0.5208 / 0.5214 against 0.5352**
+      (0.014 better at equal tokens, 4.7 std. errors) but 1.2-1.55x slower per token, so at equal time the net advantage is +0.005 at best:
+      **not adopted for the main run**
+- [ ] ~~MLA~~, ~~MTP~~, ~~sliding-window attention~~: not built; study note with the numbers that decided it (docs/learning/07-*.md)
+- **Deliverable:** ablation table #2 (one comparison, docs/EXPERIMENTS.md); decision D-017.
+- **Learn:** total against active parameters, why experts collapse and how a bias fixes it without a loss term, static shapes and capacity,
+  why equal-token and equal-time answers differ. Study note: docs/learning/07-moe-and-the-architectures-we-skipped.md.
+- **Result:** the MoE wins on tokens and loses the wall-clock argument at this size; the main run is dense. Honest caveat: one budget (100M tokens),
+  TinyStories only, nothing of the MoE tuned. 0.72 Kaggle hours in all (bench 0.09 h, pilot 0.63 h).
 
-### Phase 8: Main pretraining run ⬜
-- [ ] Best recipe + architecture from Phases 6–7, ~0.5–1B tokens (TinyStories + FineWeb-Edu mix)
-- [ ] Multi-session Kaggle run with resume; final WSD decay on a high-quality data mix
-- **Deliverable:** final base model, loss curves, sample generations.
+### Phase 8: Main pretraining run ✅
+Run on 2026-12-23 (D-018): the dense 18.88M model, the Phase 6 recipe, a new 16k tokenizer, a TinyStories + FineWeb-Edu mix.
+- [x] New byte-level BPE (16,384) trained on the mix: 17.3% fewer tokens on web text than the TinyStories-only tokenizer; data mix of
+      1,177M tokens (32.7% stories, 67.3% web) with one validation set per source (`scripts/mix_shards.py`, `scripts/prepare_data.py`)
+- [x] Best recipe from Phase 6 (the MoE was not adopted), **1.0B tokens** (15,260 steps of 65,536), Muon 0.008 + AdamW 2.5e-3, WSD 20%
+- [x] Multi-session Kaggle run with resume: a 20-minute check, then the rest (2 sessions, 2.31 h of kernel time)
+- [ ] ~~Final WSD decay on a high-quality data mix~~: dropped (no loader support or test behind it); the step-12,208 snapshot keeps the option
+- **Deliverable:** final base model (`D:\tinygpt_data\runs\main\last.pt`, 18.88M parameters, not in git), loss curves
+  (`docs/img/phase8-main-run.png`), sample generations (docs/learning/08-*.md), `scripts/plot_run.py`.
+- **Learn:** why the data decides what a small model can become, bits per byte per source, over-training on purpose, extrapolating a recipe
+  and guarding against it with a short first session, and checking a metric against an invariant. Study note: docs/learning/08-main-pretraining-run.md.
+- **Result:** validation bits per byte **0.5329 on TinyStories and 1.1620 on FineWeb-Edu** (mix average 0.9562); training loss 2.78 equals
+  validation loss, so no overfitting; the decay is worth 0.08 to 0.10 bpb; 8 skipped fp16 steps in 15,260; 137k tokens/s on two T4s (MFU 16%).
+  Honest caveats: one seed; the web half seems to cost the stories about 10% against the stories-only run of Phase 4 (a bigger model, not more
+  tokens, is the lever); the headline `val_bpb` in this run's CSV measured only the stories (found after the run, fixed, D-018 Correction).
+  3.03 of the 6 Kaggle hours approved (bench 0.09 h, pilot 0.63 h, main run 2.31 h).
 
 ## Part D: Post-training
 

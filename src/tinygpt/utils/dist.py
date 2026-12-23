@@ -100,6 +100,12 @@ def all_reduce_grads(params: Iterable[torch.Tensor]) -> None:
 
 
 @torch.no_grad()
+def all_reduce_inplace(t: torch.Tensor) -> None:
+    """SUM a tensor over all ranks, in place (the MoE expert loads: all ranks need the total)."""
+    dist.all_reduce(t)
+
+
+@torch.no_grad()
 def all_reduce_sum(value: float | torch.Tensor, device: torch.device) -> float:
     """Sum a scalar over all ranks (used to average the logged loss)."""
     t = torch.as_tensor(value, dtype=torch.float32, device=device).reshape(1).clone()

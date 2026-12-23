@@ -28,7 +28,7 @@ PEAK_TFLOPS = {
 
 
 def flops_per_token(cfg: ModelConfig) -> float:
-    n = cfg.num_params_estimate()
+    n = cfg.num_active_params_estimate()  # a mixture of experts only computes the experts it uses
     if not cfg.tie_embeddings:
         n -= cfg.vocab_size * cfg.d_model  # untied input embedding is a lookup, not a matmul
     return 6.0 * n + 12.0 * cfg.n_layer * cfg.d_model * cfg.seq_len

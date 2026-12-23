@@ -42,7 +42,10 @@ def main() -> None:
     if not m.tie_embeddings:
         groups["lm head (untied)"] = model.lm_head.weight.numel()
     total = model.num_parameters()
+    active = model.num_active_parameters()
     print(f"parameters: {total / 1e6:.2f}M  (estimate {m.num_params_estimate() / 1e6:.2f}M)")
+    if active != total:
+        print(f"active per token: {active / 1e6:.2f}M  ({100 * active / total:.0f}% of the total)")
     for k, v in groups.items():
         print(f"  {k:30s} {v / 1e6:7.2f}M  {100 * v / total:5.1f}%")
     print(f"head_dim={m.head_dim}  heads={m.n_head}  kv_heads={m.n_kv_head}  ffn_dim={m.ffn_dim}")
@@ -53,7 +56,7 @@ def main() -> None:
     )
     mha = m.kv_cache_bytes_per_token(2) * m.n_head // m.n_kv_head
     print(f"  (plain MHA would need {mha / 1024:.1f} KiB/token, {m.n_head // m.n_kv_head}x more)")
-    flops_tok = 6 * (total - model.tok_emb.weight.numel() + m.vocab_size * m.d_model)
+    flops_tok = 6 * (active - model.tok_emb.weight.numel() + m.vocab_size * m.d_model)
     print(f"training FLOPs/token ~ 6N = {flops_tok / 1e6:.0f} MFLOPs (+ attention)")
 
     if args.time:

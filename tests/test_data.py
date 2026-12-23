@@ -87,6 +87,16 @@ def test_iter_jsonl_and_dispatch(tmp_path):
         list(iter_documents([tmp_path / "a.csv"]))
 
 
+def test_iter_parquet_reads_only_the_text_column(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    f = tmp_path / "a.parquet"
+    # three row groups, so the reader has to move across group boundaries
+    table = pa.table({"text": ["x y", "z", "w"], "id": ["1", "2", "3"]})
+    pq.write_table(table, f, row_group_size=1)
+    assert list(iter_documents([f])) == ["x y", "z", "w"]
+
+
 # ---- cleaning ---------------------------------------------------------------------------------
 
 

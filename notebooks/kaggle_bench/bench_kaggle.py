@@ -1,14 +1,16 @@
-"""Kaggle launcher for the Phase 6 checks: Muon GPU tests, proxy-model throughput, Muon's step cost.
+"""Kaggle launcher for the Phase 7 check: does the mixture-of-experts model run well on a T4?
 
-Needs only the code dataset (synthetic tokens, no training data). About 15 minutes in total and a
+Needs only the code dataset (synthetic tokens, no training data). About 10 minutes in total and a
 hard 22-minute budget: this is a benchmark, not a training run. Each stage is a subprocess with a
 timeout, so a hang cannot eat the session. Everything printed ends up in the kernel log.
 
-What it answers (docs/EXPERIMENTS.md, Phase 6):
-  1. Does fp16 Newton-Schulz / the Muon fast path / Muon + torch.compile behave on a real T4?
-  2. How fast is the 3.7M-parameter proxy, and which micro-batch is best? (sets the sweep budget)
-  3. What does Muon cost per step next to AdamW, and does the fast path pay off?
-  4. Do two single-GPU processes (the sweep plan: one run per GPU) slow each other down?
+What it answers (docs/EXPERIMENTS.md, Phase 7):
+  1. Is the MoE layer faithful under fp16 and torch.compile? (the two MoE tests in
+     tests/test_gpu.py: compiled == eager, the in-place load counters work inside the compiled
+     graph, and a Muon + fp16 + compile training loop learns)
+  2. How fast is the 30.7M-parameter MoE next to the 18.9M dense model it is compared with, and how
+     much memory does it need at micro-batch 16 and 32? (sets the pilot's micro-batch and time-out)
+(The Phase 6 version of this launcher, with the Muon GPU tests and step costs, is in git history.)
 """
 
 import glob
@@ -49,75 +51,37 @@ def run(title: str, cmd: list[str], timeout: int) -> None:
         print(f"----- TIMEOUT after {timeout}s", flush=True)
 
 
-def run_parallel(title: str, cmds: list[tuple[str, list[str]]], timeout: int) -> None:
-    """One process per GPU, at the same time (what a two-worker sweep does)."""
-    if over_budget(title):
-        return
-    print(f"\n===== {title} =====", flush=True)
-    procs = []
-    for gpu, cmd in cmds:
-        e = {**env, "CUDA_VISIBLE_DEVICES": gpu}
-        procs.append((gpu, subprocess.Popen(
-            cmd, cwd=code_root, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        )))  # fmt: skip
-    for gpu, p in procs:
-        try:
-            out, _ = p.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            out = "TIMEOUT"
-        print(f"--- process on GPU {gpu} (exit {p.returncode}) ---\n{out}", flush=True)
-    print(f"----- done ({(time.time() - T0) / 60:.1f} min in)", flush=True)
-
-
 def variant(name: str, *overrides: str) -> list[str]:
     return ["--variant", f"{name}:" + ",".join(overrides)]
 
 
-PROXY = "configs/proxy.yaml"  # width 128, 8 layers, micro-batch 32 x 1 = 32,768 tokens per step
-D384 = ["model.d_model=384", "model.n_head=6", "model.n_kv_head=2"]
+# The 19M model of stage D2 (width 384), Muon with fp16 Newton-Schulz: exactly the pilot's step.
+D384_MUON = [
+    "model.d_model=384", "model.n_head=6", "model.n_kv_head=2",
+    "optim.name=muon", "optim.foreach=true", "optim.muon_ns_dtype=fp16",
+]  # fmt: skip
+MB16 = ["train.micro_batch_size=16", "train.grad_accum_steps=2"]
 
 
-def bench(overrides: list[str], *variants: list[str]) -> list[str]:
+def bench(*variants: list[str]) -> list[str]:
     """scripts/bench.py: positional overrides must come BEFORE the --steps/--variant options."""
-    cmd = [py, "scripts/bench.py", PROXY, "train.compile=true", *overrides]
+    cmd = [py, "scripts/bench.py", "configs/proxy.yaml", "train.compile=true", *D384_MUON]
     cmd += ["--steps", "20", "--warmup", "5"]
     return [*cmd, *[a for v in variants for a in v]]
 
 
 run(
-    "GPU tests: fp16 Newton-Schulz, Muon fast path, Muon + compile + fp16 training",
-    [py, "-m", "pytest", "tests/test_gpu.py", "-q", "-s", "-p", "no:cacheprovider"],
-    600,
-)
-
-run(
-    "1 GPU, compiled: proxy throughput (baseline = width 128, micro-batch 32)",
-    bench(
-        [],
-        variant("mb16x2", "train.micro_batch_size=16", "train.grad_accum_steps=2"),
-        variant("eager", "train.compile=false"),
-        variant("d256", "model.d_model=256", "model.n_head=4", "model.n_kv_head=2"),
-        variant("d384", *D384),
-    ),
+    "GPU tests: MoE under fp16 + torch.compile (parity with eager, counters, Muon training loop)",
+    [py, "-m", "pytest", "tests/test_gpu.py", "-k", "moe", "-q", "-s", "-p", "no:cacheprovider"],
     900,
 )
 
-for width, extra in (("128", []), ("384", D384)):
-    run(
-        f"1 GPU, compiled: what Muon costs per step (width {width}; baseline = AdamW)",
-        bench(
-            extra,
-            variant("muon_loop", "optim.name=muon"),
-            variant("muon_fast", "optim.name=muon", "optim.foreach=true"),
-            variant("muon_fast_fp16", "optim.name=muon", "optim.foreach=true",
-                    "optim.muon_ns_dtype=fp16"),
-        ),
-        600,
-    )  # fmt: skip
-
-run_parallel(
-    "two processes at once, one per GPU (compare tok/s with the solo baseline above)",
-    [("0", bench([])), ("1", bench([]))],
-    400,
+run(
+    "1 GPU, compiled: dense (baseline, micro-batch 32 = stage D2) vs MoE (30.7M, 18.9M active)",
+    bench(
+        variant("dense_mb16x2", *MB16),
+        variant("moe_mb16x2", "model.mlp=moe", *MB16),
+        variant("moe_mb32", "model.mlp=moe"),
+    ),
+    900,
 )

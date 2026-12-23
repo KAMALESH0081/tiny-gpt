@@ -18,6 +18,11 @@ Also report val loss (nats/token), tokens/s, peak memory, and wall-clock.
 | 2026-12-22 | ddp-smoke-t4x2 | base 18.9M, same config and seed as base-tinystories (lr plateau, no decay), **torch.compile + 2-GPU data parallel** | Kaggle Tesla T4 x2 | 16.4M (250 steps) | 0.821 @ 250 | 2.377 @ 250 | **160.9k steady** (steps 20-250, 3.4x the first run) | first run had val bpb 0.824 / loss 2.384 at step 250; train loss within 0.03 of it at every logged step (identical to 4 decimals through step 50); 0 skipped fp16 steps; compile took ~30 s |
 | 2026-12-22 | smoke-kaggle-t4-resume | same run, resumed from step-197 checkpoint (previous kernel output attached) to step 400 | Kaggle Tesla T4 (1 of 2 GPUs) | 26.2M (400 steps) | 0.735 @ step 400 (0.944 @ 200, 0.822 @ 300) | 2.127 @ step 400 | 46.6k steady (data copied to /tmp first) | train loss 2.11 @ step 400; 0 skipped fp16 steps; run took 291 s after resume |
 | 2026-12-22 to 12-23 | **phase6-sweeps** | 114 runs in stages A-D (proxy 3.7M to 18.9M; see "Phase 6 sweeps" below); the 19M confirmation: Muon (spectral lr 0.007, fp16 Newton-Schulz) against AdamW (lr 2e-3), WSD 20%, 32,768 tok/step | Kaggle Tesla T4 x2, one run per GPU | 100M (19M runs), 25M-100M (proxy) | **0.5352** (Muon, 2 seeds) vs 0.5513 (AdamW) | 1.549 vs 1.596 | 78k / 70k (Muon, GPU 0 / 1), 80k / 72k (AdamW) | 6.54 hours of Kaggle session time in all; recipe in D-016; ablation table #1 below |
+| 2026-12-23 | p7-moe-bench | d384 dense 18.88M against MoE 30.73M (18.93M active), Muon + fp16 Newton-Schulz, `torch.compile`, synthetic tokens | Kaggle Tesla T4 (1 GPU) | 32,768 tok/step x 20 | n/a | n/a | 89,983 dense / **57,893 MoE** (16 x 2 micro-batches) | MoE costs 1.55x per token (MFU 13.5% against 20.9% on active FLOPs; 5.2 against 3.7 GB); 2 GPU tests pass (fp16 and compile match the fp32 gradient to cosine 0.99999); 5.1 minutes of compute |
+| 2026-12-23 | **p7a-moe-pilot** | MoE (16 routed, top 6, hidden 128 + shared 256), the D2 recipe (Muon 0.007 + AdamW 2e-3, WSD 20%, 32,768 tok/step), seeds 1337 and 1338 | Kaggle Tesla T4 x2, one run per GPU | 100M each (3,052 steps) | **0.5208 / 0.5214** (dense: 0.5352 / 0.5352) | 1.5072 / 1.5089 | 57.8k / 58.8k (dense 77.8k / 69.7k) | 0.0141 bpb better at equal tokens (4.7 std. errors), 1.2 to 1.55x slower per token; **not adopted for the main run** (D-017); 37.5 minutes of kernel time; 0 skipped fp16 steps |
+| 2026-12-23 | tokenizer-mix16k | BPE, 16,384 vocab, 150 MB sample (50 MB TinyStories + 100 MB FineWeb-Edu, normalized and filtered) | laptop i3-N305 | n/a | n/a | n/a | n/a | train 61 s; held-out compression: web text 4.244 bytes/token against 3.509 for the TinyStories-only tokenizer (17.3% fewer tokens), stories 4.099 against 4.151 (+1.3% tokens); round trip exact |
+| 2026-12-23 | data-mix16k | TinyStories (full) + FineWeb-Edu `sample/10BT/000_00000.parquet`, clean + exact dedup, new 16k tokenizer, mixed by `scripts/mix_shards.py` | laptop i3-N305, 2-3 workers | **1,177.0M train (385.1M stories 32.7% + 791.9M web 67.3%)** / 5.9M val | n/a | n/a | n/a | 1,799,240 + 723,851 documents kept (320,239 + 1,487 exact duplicates dropped); 4.121 / 4.219 / 4.187 bytes per token; web 533 s (6.3 MB/s), stories 304 s (5.2 MB/s); 2.3 GB, uploaded to Kaggle as a private dataset |
+| 2026-12-23 | **main** | dense 18.88M (d384, 8 layers) on the mix (32.7% TinyStories + 67.3% FineWeb-Edu), Muon 0.008 + AdamW 2.5e-3, WSD (200 warmup, 20% decay), 65,536 tok/step, seed 1337, fp16 + compile + 2-GPU data parallel | Kaggle Tesla T4 x2 | **1,000.1M** (15,260 steps, 0.85 passes) | **stories 0.5329 / web 1.1620** (mix average 0.9562) | 2.775 (mix, computed); train 2.78 | 140.5k (session 1), 136.6k (session 2) | two kernel sessions, 2.31 h (3.03 of the 6 h cap with the bench and the pilot); 8 skipped fp16 steps; the logged `val_bpb` column of this run is stories-only, see "Phase 8"; checkpoint D:\tinygpt_data\runs\main\last.pt, snapshot at step 12,208 |
 
 ## Model facts (Phase 3, default `configs/base.yaml`)
 
@@ -432,6 +437,173 @@ AdamW by 0.016 bpb at 100M tokens and by 0.010 to 0.015 at equal wall-clock, for
 token-efficiency factor of 1.3 to 1.5x that shrinks as the budget grows (1.5x at 50M tokens, 1.3x at 100M); whether it survives
 Phase 8's 0.5 to 1B tokens is not known. (3) On TinyStories the vocabulary size is a question of speed, not of quality.
 
+## Phase 7: the mixture-of-experts layer (Kaggle T4)
+
+Phase 7 was cut to one architecture, DeepSeekMoE-style (D-017): 1 shared expert (hidden width 256) and 16 routed experts
+(hidden width 128) of which the top 6 run per token, so the active hidden width is 256 + 6 x 128 = 1,024, the width of the dense
+SwiGLU it replaces. d384, 8 layers: **30.73M parameters in total, 18.93M active per token** (dense: 18.88M; the extra 0.05M is
+the router). MLA, MTP and sliding-window attention were not built (study note in docs/learning/07-moe-and-the-architectures-we-skipped.md).
+
+### Does it run on a T4, and what does it cost? (kernel `tinygpt-bench` v6, 5.1 minutes of compute)
+
+**GPU tests** (`tests/test_gpu.py -k moe`, 2 passed, 70.8 s): the d384 MoE model with fp16 autocast, eager and `torch.compile`d,
+on one batch of 32 x 1,024 tokens. Loss 9.77921 in both modes; the gradient of each has cosine **0.999993** to the fp32 gradient,
+and eager against compiled 0.999996. At initialization 19,193 of the 393,216 expert assignments (4.9%) overflow the capacity in
+fp32, 19,173 in fp16 eager and 19,184 compiled (a few tokens next to a routing tie go the other way), and the busiest expert
+takes 2.07x its fair share, as it should before the load-balancing bias has done anything. A 15-step run with Muon (fp16
+Newton-Schulz), fp16 and compile overfits one batch: loss 9.779 -> 2.954.
+
+**Speed** (one T4, compiled, Muon + fp16 Newton-Schulz, synthetic tokens, 32,768 tokens per step, 20 timed steps after 5 warm-up
+steps; `scripts/bench.py`). MFU counts the *active* parameters' FLOPs (counting the idle experts would flatter the MoE).
+
+| Model | Micro-batch | Tokens/s | ms per step | MFU | Memory | Forward / backward / optimizer |
+|---|---|---|---|---|---|---|
+| Dense 18.88M | 32 x 1 | 93,102 | 352.0 | 21.6% | 6.92 GB | 28.9 / 65.1 / 5.5% |
+| Dense 18.88M | 16 x 2 | 89,983 | 364.2 | 20.9% | 3.65 GB | 28.5 / 65.7 / 5.4% |
+| **MoE 30.73M (18.93M active)** | 16 x 2 | **57,893** | 566.0 | 13.5% | 5.23 GB | 35.3 / 58.2 / 5.8% |
+| MoE 30.73M (18.93M active) | 32 x 1 | 56,791 | 577.0 | 13.2% | 9.89 GB | 34.5 / 59.0 / 5.7% |
+
+- **The MoE costs 1.55x per token** (89,983 / 57,893 at the same micro-batch) for the same *active* parameters. The forward pass
+  is where it shows (35% of the step against 29%): the dispatch is gathers and scatters into padded `(experts, capacity, d)`
+  buffers, which are memory-bound, and each expert's matrices are only 384 x 128, too small to keep a tensor core busy. The
+  padding itself adds 25% matmul work (capacity factor 1.25). The optimizer share is the same 5.5%: Muon treats each expert's
+  matrix as one more matrix.
+- **The break-even for the pilot follows from that.** With the equal-time slope of Phase 6 (0.036 to 0.038 bpb per doubling of
+  tokens) a dense model that is allowed the MoE's training time sees 1.55x the tokens, worth log2(1.55) x 0.037 = **0.023 bpb**.
+  Adding the noise of one comparison (about 0.006 for the mean of two seeds against two seeds) gives the decision rule used in
+  the pilot: the MoE must reach about **0.505 or better at 100M tokens**, against the dense models' 0.5352.
+- Memory is not a problem at micro-batch 16 x 2 (5.2 GB of the T4's 15 GB), so the pilot uses 16 x 2. The first compiled
+  step took 66.6 s for the MoE against 36.0 s for the dense model (both at 16 x 2).
+
+### The pilot: does it beat the dense model? (`p7a-moe-pilot`, kernel `tinygpt-sweep` v5, 37.5 minutes)
+
+Two MoE runs on the stage D2 recipe, so the dense Muon runs of D2 are the reference: d384, **100M tokens** (3,052 steps of 32,768
+tokens, warmup 92), WSD with a 20% linear decay, Muon 0.007 with fp16 Newton-Schulz and AdamW 2e-3 for the embedding and the norm
+gains, micro-batch 16 x 2. The router is on AdamW, the capacity factor 1.25, the balancing step 0.001; nothing else was tuned.
+One run per GPU, as in D2. None of the four runs skipped a step or diverged. Kernel time 37.5 minutes (the budget was under an hour).
+
+| Run | GPU | Val bpb | Steady tok/s | Whole run (with compile and 5 evaluations) |
+|---|---|---|---|---|
+| **MoE**, seed 1337 | 0 | **0.5208** | 57,778 | 36.1 min |
+| **MoE**, seed 1338 | 1 | **0.5214** | 58,813 | 35.6 min |
+| Dense Muon, seed 1337 (D2) | 0 | 0.5352 | 77,824 | 23.4 min |
+| Dense Muon, seed 1338 (D2) | 1 | 0.5352 | 69,657 | 25.6 min |
+
+Val bpb of the mean of the two seeds along the run (steps 610 / 1,220 / 1,830 / 2,440 / 3,050, the last after the decay):
+
+| | 610 | 1,220 | 1,830 | 2,440 | 3,050 |
+|---|---|---|---|---|---|
+| Dense | 0.6790 | 0.6280 | 0.6066 | 0.5956 | 0.5352 |
+| MoE | 0.6683 | 0.6151 | 0.5934 | 0.5815 | 0.5211 |
+| Difference | -0.0107 | -0.0130 | -0.0131 | -0.0141 | **-0.0141** |
+
+- **Equal tokens: the MoE is better by 0.0141 bpb (-2.6%).** With sigma = 0.003 per run, the standard error of two means of two is
+  0.003: **4.7 standard errors**, and the two seeds agree within 0.0006. The gap opens early (-0.011 at 20% of the run) and stays
+  between -0.013 and -0.014 from 40% on; it does not grow with the tokens inside 100M.
+- **Equal time: not better by enough.** The dense model that is given the MoE's training time sees as many times more tokens as it is
+  faster, and each doubling is worth 0.037 bpb (stage D2's slope). The speed ratio is not one number, so all of them are shown:
+
+| Dense tok/s / MoE tok/s | Source | Dense's gain from the extra tokens | MoE's net advantage | Bar to adopt (0.006) |
+|---|---|---|---|---|
+| 1.18 | pilot, GPU 1 | 0.0090 | +0.0051 | not reached |
+| 1.27 | pilot, mean of both GPUs | 0.0125 | +0.0016 | not reached |
+| 1.35 | pilot, GPU 0 | 0.0159 | -0.0018 | not reached |
+| 1.55 | bench, one T4, synthetic tokens | 0.0235 | -0.0094 | not reached |
+
+  **The rule fixed before the pilot** (D-017: adopt only if the MoE beats dense by more than the noise, about 0.006, *after* its
+  slowdown) **is not met under any of the four ratios**; at the best one the margin is +0.0051, at the worst the MoE is behind. The
+  MoE's speed matched its bench (57.8k and 58.8k against 57.9k) while the dense runs were 14 to 23% slower than in the bench (77.8k
+  and 69.7k against 90.0k); the cause was not investigated (two training processes shared the VM's CPU cores, and the MoE's longer GPU
+  steps would hide that), which is why the ratio is shown four ways. For the main run (two T4s, data parallel, one process pair)
+  the true ratio is between the pilot's and the bench's.
+- **The load balancer works.** The first logging interval (steps 1-20) dropped 18.5% / 19.9% of the assignments, with the busiest expert at
+  2.4x / 2.55x its fair share (bias 0, router at its initialization). By step 100 the drop was 2.3% / 2.5%, by step 300 0.2% / 0.3%; over
+  steps 300-3,052 it averaged 0.19% / 0.23%, and in the last tenth of the run 0.06% / 0.04% with the busiest expert at 1.10x (1.02x / 1.03x
+  at the end). Through the stable phase the busiest expert wandered between 1.1x and 1.7x. So the capacity of 1.25 cost almost nothing
+  after the first minute, and no routing collapse happened.
+
+**What stays open (said plainly).** (1) One comparison: two seeds, one budget (100M tokens), TinyStories only; the pilot says nothing about
+10x the tokens or about web text, where the extra 12M parameters might hold more facts. (2) Nothing of the MoE was tuned (expert count and
+width, top-k, shared width, capacity, bias step, router optimizer); the dense recipe was tuned for 114 runs. (3) The MoE's 1.2 to 1.55x
+cost is an implementation property, not a law: a dispatch that casts to fp16 before the scatter or fewer, larger experts could shrink it, and a
+1.2x MoE would clear the bar. (4) The MoE is rejected *for the main run*, not for good: the layer, its tests and its flag stay in the library.
+
+## Phase 8: the main pre-training run (Kaggle 2 x T4)
+
+The dense 18.88M model of Phase 3 (the MoE was not adopted, D-017) on the TinyStories + FineWeb-Edu mix of D-018: **15,260 steps of 65,536
+tokens = 1,000,079,360 tokens**, 0.85 passes over the 1,177M-token mix, Muon 0.008 on the hidden matrices and AdamW 2.5e-3 on the embedding
+and norm gains, WSD with 200 warmup steps and a linear decay over the last 20% (steps 12,208 to 15,260), weight decay 0.1, fp16 with loss
+scaling, `torch.compile`, own 2-GPU data parallel, seed 1337. Nothing was tuned on the mix. The figure is `scripts/plot_run.py` on the run's `metrics.csv`.
+
+![Main run: training loss and validation bits per byte](img/phase8-main-run.png)
+
+| Session | Kernel | Steps | Tokens | Training time | Kernel time | Tokens/s (average) | Skipped fp16 steps |
+|---|---|---|---|---|---|---|---|
+| 1, the 20-minute check | `tinygpt-train` v5 | 1 to 2,289 | 150.0M | 1,171 s | 0.38 h | 140.5k | 0 |
+| 2, the rest | `tinygpt-train` v6 | 2,290 to 15,260 | 850.1M | 6,792 s | 1.93 h | 136.6k | 8 |
+| **Total** | | 15,260 | **1,000.1M** | 7,963 s (2.21 h) | **2.31 h** | 125.6k over everything | 8 |
+
+With the benchmark (0.09 h) and the MoE pilot (0.63 h) the Kaggle total of this phase is **3.03 of the 6 h** that were approved. Session 2
+resumed from session 1's `last.pt` (step 2,289) and went on to the end; `metrics.csv` has no repeated or missing step.
+
+### Validation bits per byte on each source (the last column is computed, not logged)
+
+Each source has its own fixed validation set (documents chosen by hash, never trained on); 100 micro-batches of 16 x 1,024 tokens per
+evaluation, the same windows every time. The mix average weighs the two by the bytes of their full validation sets (32.7% stories, 67.3% web).
+
+| Step | Tokens | TinyStories | FineWeb-Edu | Mix average |
+|---|---|---|---|---|
+| 1,000 | 65.5M | 0.6942 | 1.3819 | 1.1569 |
+| 2,000 | 131.1M | 0.6533 | 1.3289 | 1.1079 |
+| 3,000 | 196.6M | 0.6382 | 1.3055 | 1.0872 |
+| 4,000 | 262.1M | 0.6292 | 1.2955 | 1.0775 |
+| 5,000 | 327.7M | 0.6274 | 1.2863 | 1.0708 |
+| 6,000 | 393.2M | 0.6218 | 1.2797 | 1.0645 |
+| 7,000 | 458.8M | 0.6190 | 1.2756 | 1.0608 |
+| 8,000 | 524.3M | 0.6166 | 1.2724 | 1.0579 |
+| 9,000 | 589.8M | 0.6144 | 1.2707 | 1.0560 |
+| 10,000 | 655.4M | 0.6151 | 1.2667 | 1.0536 |
+| 11,000 | 720.9M | 0.6103 | 1.2660 | 1.0515 |
+| 12,000 | 786.4M | 0.6107 | 1.2639 | 1.0502 |
+| 13,000 | 852.0M | 0.5931 | 1.2410 | 1.0290 |
+| 14,000 | 917.5M | 0.5683 | 1.2074 | 0.9983 |
+| 15,000 | 983.0M | 0.5377 | 1.1684 | 0.9621 |
+| **15,260 (end)** | **1,000.1M** | **0.5329** | **1.1620** | **0.9562** |
+
+The mix average at the end is 2.775 nats per token on the validation mix (the bits per byte times ln 2 times the validation set's 4.187
+bytes per token), and the training loss averaged over the last ten logs is 2.78: **train and validation agree, there is no overfitting
+at 0.85 passes.** The last logged training value, 2.74, is a 10-step window (the run ends 10 steps after a log), so the figure's end label
+is lower than that average.
+
+- **Plateau then decay, as in Phase 6.** From step 4,000 to 12,000 (524M tokens at the peak rate) the stories gained 0.0185 and the web text
+  0.0316. The decay then took **0.0778 off the stories (-12.7%) and 0.1019 off the web text (-8.1%)** from the evaluation at step 12,000 to the end,
+  in 3,260 steps (214M tokens), 3 to 4 times what the plateau gave, and both curves were still falling when the rate reached zero.
+- **Stability.** No divergence. Gradient norm 4.5 at step 50 (warmup), below 1.4 from step 100, between 0.31 and 0.59 after step 500. The
+  loss scale rose from 65,536 to 2,097,152 and backed off 8 times (log windows ending at steps 5,250, 6,700, 7,700, 8,750, 10,350, 11,400,
+  11,800, 14,450), each costing one skipped step: 0.05% of the steps, none in session 1.
+- **Throughput.** The first intervals after the resume ran at 166k tokens/s (in line with Phase 5's 149k to 175k), fell to 131k to 139k within
+  300 steps, and then held between 135k and 138k (10th to 90th percentile of the logged intervals: 134.7k to 137.7k) for the remaining 12,600
+  steps. That shape looks like the T4s throttling as they heat up; clocks and temperatures were not logged, so it is a guess. **MFU 15.9%**
+  (151 MFLOP per token, 65 TFLOPS per T4, two T4s), 76% of two times the 90.0k tokens/s that one T4 gave in the Phase 7 bench for the same
+  model and micro-batch. Where the other 24% goes (the gradient all-reduce over PCIe, real data loading against synthetic tokens, the
+  throttling) was not measured.
+- **What the model does.** Samples with fixed seeds (docs/learning/08-main-pretraining-run.md): the stories are coherent and well formed;
+  the web text is grammatical and on topic in register but mostly wrong ("the water cycle has a magnetic field"). The snapshot at the
+  start of the decay (step 12,208) drifts further off topic on the same prompts and seed.
+- **The cost of sharing the model.** The stories-only run of Phase 4 reached **0.486** on these same validation documents with 380M story
+  tokens and AdamW (run log at the top, `base-tinystories`). The mix reaches 0.533 with 327M story tokens and the better optimizer. So the web text
+  seems to cost the stories about 0.05 bits per byte (10%) at this model size, i.e. the model is capacity-bound, not data-bound. This
+  compares two recipes and one seed each; a stories-only control with the Phase 6 recipe would settle it and was not run.
+
+### How to read this run's `metrics.csv` (a mistake found after the run)
+
+The `val_loss` and `val_bpb` columns of this run, and `final_val_bpb`, `best_val_bpb` and `val_curve` in its `result.json`, are **not** the mix's.
+The trainer then evaluated the union validation set as a third set; the set is read front to back and the stories' file comes first, so
+its 1.6M tokens were all TinyStories, and the bits per byte divided by the mix's 4.187 bytes per token instead of the stories' 4.121. They
+are the stories' number times 0.98422 at every evaluation (final: 0.5245 against 0.5329), which is also why they were lower than both sources.
+Use `val_bpb_tinystories` and `val_bpb_fineweb_edu` (valid, unaffected), or the mix average `0.3271 x stories + 0.6729 x web`. The trainer is
+fixed (D-018, Correction) and its test fails on the old code.
+
 ## Ablation tables (Phases 6-7)
 
 Fixed-token comparison at N tokens, plus fixed-time comparison at T minutes; at least 2 seeds where affordable.
@@ -485,6 +657,15 @@ two single runs is 0.0042).
 
 ### Table #2: architecture (Phase 7)
 
-| Variant | Params (total/active) | Val bpb @ N tok | Val bpb @ T min | Verdict |
-|---|---|---|---|---|
-| | | | | |
+One variant instead of the planned four (D-017); the 19M model, 100M tokens, the D2 recipe; the reference is the pair of dense Muon runs
+of stage D2. "@ equal time" adds what the dense model gains from the extra tokens its speed advantage buys (0.037 bpb per doubling), at the
+pilot's mean speed ratio (the MoE runs at 0.79x) and, in brackets, at the bench's (0.64x).
+
+| Variant | Params (total / active) | Val bpb @ 100M tokens | vs dense (std. errors) | Speed | Val bpb @ equal time | Verdict |
+|---|---|---|---|---|---|---|
+| **Dense** SwiGLU 1,024 (reference, 2 seeds) | 18.88M / 18.88M | 0.5352, 0.5352 | | 1.00x | same | reference |
+| MoE: 16 routed (128) top 6 + shared (256), 2 seeds | 30.73M / 18.93M | 0.5208, 0.5214 | -0.0141 (-4.7) | 0.79x (bench 0.64x) | 0.5336 [0.5446] | better at equal tokens, not at equal time: **not adopted for the main run** |
+| MLA | not built | | | | | study note: the cache is already 4.0 KiB per token, MLA would hold 4.5 |
+| MTP | not built | | | | | study note: +43% matmul work for the extra head |
+| Sliding-window attention | not built | | | | | study note: nothing to save at a 1,024-token context |
+

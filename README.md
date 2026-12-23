@@ -20,7 +20,7 @@ Finding out honestly is the point.
 |---|---|---|
 | A. Foundations | 0 Scaffold · 1 BPE tokenizer · 2 Data · 3 Baseline GPT · 4 Trainer | ✅ Phases 0–4 |
 | B. Fast | 5 Performance pass (compile, DDP, fused ops) | ✅ 47k → ~160k tokens/s (3.4×) on 2×T4 |
-| C. Clever | 6 Muon / WSD / recipe ablations · 7 MLA / MoE / MTP · 8 Main run | 🟨 ✅ Phase 6: Muon beats AdamW by 0.016 bpb (−2.9%) on the 19M model, 3% slower per step · 7–8 ⬜ |
+| C. Clever | 6 Muon / WSD / recipe ablations · 7 MoE (MLA, MTP: study note only) · 8 Main run | ✅ 6: Muon beats AdamW by 0.016 bpb (−2.9%) on the 19M model · 7: MoE is 0.014 bpb better per token but 1.2–1.55× slower, not adopted · 8: 1.0B tokens, **0.533 bpb on stories, 1.162 on web text** |
 | D. Post-training | 9 SFT + tool calls · 10 DPO + GRPO | ⬜ |
 | E. Ship | 11 Inference + agent + demo · 12 Write-up | ⬜ |
 
@@ -32,7 +32,7 @@ Full plan with checklists: [docs/ROADMAP.md](docs/ROADMAP.md)
 |---|---|
 | Params | ~19M (16k vocab, 8 layers, d=384, 6 query heads / 2 KV heads) |
 | Architecture | pre-RMSNorm, RoPE, SwiGLU, GQA, QK-Norm, tied embeddings, no biases |
-| Planned variants | MLA, DeepSeekMoE (shared + fine-grained experts, aux-loss-free), MTP |
+| Variants | DeepSeekMoE (`model.mlp=moe`; shared + fine-grained experts, aux-loss-free): built and tested, not adopted. MLA and MTP: study note only |
 | Optimizers | own AdamW and Muon; warmup-cosine and WSD schedules |
 | Hardware | laptop CPU (tests) · GTX 1060 (dev) · Kaggle 2×T4 (training) |
 
@@ -59,6 +59,14 @@ python scripts/generate.py runs/base-tinystories/last.pt --tokenizer path/to/tok
     --prompt "Once upon a time" --max-new-tokens 300 --seed 6
 pip install -e ".[demo]" && python scripts/app.py runs/base-tinystories/last.pt   # Gradio page at 127.0.0.1:7860
 ```
+
+## Main run (Phase 8)
+![Main run: training loss and validation bits per byte](docs/img/phase8-main-run.png)
+
+The dense 18.9M-parameter model on 1.0B tokens of TinyStories + FineWeb-Edu (Muon + AdamW, WSD, two Kaggle T4s, 2.3 hours of kernel
+time): validation **0.533 bits per byte on stories and 1.162 on web text**. It writes coherent stories and fluent but mostly wrong web
+text; unpicked samples are in [docs/learning/08](docs/learning/08-main-pretraining-run.md). Numbers and caveats (one seed; a
+validation-metric bug found and fixed after the run): [EXPERIMENTS](docs/EXPERIMENTS.md).
 
 ## Quickstart
 ```bash

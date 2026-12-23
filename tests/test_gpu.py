@@ -17,9 +17,9 @@ from tinygpt.model import GPT
 pytestmark = pytest.mark.gpu
 
 
-def _model_and_batch(seed: int = 0):
+def _model_and_batch(seed: int = 0, **model_kw):
     cfg = load_config("configs/base.yaml").model
-    cfg = replace(cfg, attn_impl="sdpa")
+    cfg = replace(cfg, attn_impl="sdpa", **model_kw)
     torch.manual_seed(seed)
     model = GPT(cfg).cuda().train()
     g = torch.Generator().manual_seed(seed)
@@ -155,3 +155,70 @@ def test_muon_training_step_reduces_loss_with_fp16_and_compile():
     print(f"Muon fp16 overfit: loss {losses[0]:.3f} -> {losses[-1]:.3f}")
     assert losses[-1] < losses[0] - 1.0
     assert scaler.skipped_steps == 0
+
+
+# ---- Mixture of experts (Phase 7) ------------------------------------------------------------
+
+
+def _moe_counts(model):
+    """Expert loads + dropped assignments counted by the forward passes since the last call."""
+    moes = model.moe_layers()
+    out = torch.stack([torch.cat([m.load, m.dropped.reshape(1)]) for m in moes]).clone()
+    for m in moes:
+        m.load.zero_()
+        m.dropped.zero_()
+    return out
+
+
+def test_moe_fp16_and_compile_match_eager():
+    if torch.cuda.get_device_capability() < (7, 0):
+        pytest.skip("torch.compile needs compute capability >= 7.0")
+    model, x, y = _model_and_batch(mlp="moe", ffn_dim=None)
+    _, g32 = _loss_and_grad(model, model, x, y, None)  # the fp32 "truth"
+    c32 = _moe_counts(model)
+    le, ge = _loss_and_grad(model, model, x, y, torch.float16)
+    ce = _moe_counts(model)
+    lc, gc = _loss_and_grad(torch.compile(model), model, x, y, torch.float16)
+    cc = _moe_counts(model)
+    print(f"loss eager {le:.5f} compiled {lc:.5f} | cosine to fp32: eager {_cosine(ge, g32):.6f} "
+          f"compiled {_cosine(gc, g32):.6f} | eager vs compiled {_cosine(ge, gc):.6f}")  # fmt: skip
+
+    def busiest(c):  # busiest expert's load / fair share, worst layer
+        return float((c[:, :-1].max(1).values / c[:, :-1].mean(1)).max())
+
+    print(f"assignments {int(c32[:, :-1].sum())} | dropped fp32 {int(c32[:, -1].sum())} "
+          f"eager {int(ce[:, -1].sum())} compiled {int(cc[:, -1].sum())} | busiest / fair share: "
+          f"eager {busiest(ce):.2f} compiled {busiest(cc):.2f}")  # fmt: skip
+    assert cc.sum() > 0  # the in-place counters really run inside the compiled graph
+    assert torch.allclose(ce, cc, rtol=0.02, atol=2)  # same routing, give or take rounding flips
+    assert abs(lc - le) / le < 5e-3
+    assert _cosine(gc, g32) > _cosine(ge, g32) - 0.005
+    assert _cosine(ge, gc) > 0.98 and _cosine(ge, g32) > 0.95
+
+
+def test_moe_training_step_reduces_loss_with_muon_fp16_and_compile():
+    if torch.cuda.get_device_capability() < (7, 0):
+        pytest.skip("torch.compile needs compute capability >= 7.0")
+    from tinygpt.config import OptimConfig
+    from tinygpt.optim import LossScaler, build_optimizer
+
+    model, x, y = _model_and_batch(mlp="moe", ffn_dim=None)
+    cfg = OptimConfig(name="muon", foreach=True, lr=3e-3, muon_lr=0.02, muon_ns_dtype="fp16")
+    opt = build_optimizer(model, cfg)
+    scaler = LossScaler(enabled=True)
+    fwd = torch.compile(model)
+    losses = []
+    for _ in range(15):  # as the trainer does it: step, then one load-balancing bias step
+        with torch.autocast("cuda", dtype=torch.float16):
+            _, loss = fwd(x, y)
+        scaler.scale_loss(loss).backward()
+        _, ok = scaler.unscale_and_clip(model.parameters(), 1.0)
+        if ok:
+            opt.step()
+        opt.zero_grad(set_to_none=True)
+        model.balance_moe()
+        losses.append(loss.item())
+    print(f"MoE + Muon fp16 overfit: loss {losses[0]:.3f} -> {losses[-1]:.3f}")
+    assert losses[-1] < losses[0] - 1.0
+    assert scaler.skipped_steps == 0
+    assert any(m.bias.abs().max() > 0 for m in model.moe_layers())  # the balancer ran

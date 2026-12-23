@@ -45,7 +45,10 @@ def iter_parquet(path: str | Path, text_key: str = "text") -> Iterator[str]:
         import pyarrow.parquet as pq
     except ImportError as e:  # pragma: no cover
         raise ImportError("Reading .parquet needs `pip install pyarrow`") from e
-    pf = pq.ParquetFile(path)
+    # pre_buffer=False: with pyarrow's default (True) every byte read is kept until the file is
+    # closed, so streaming one FineWeb-Edu file (3.3 GB of text) grew the process to 2 GB+ and
+    # stalled a 8 GB laptop; without it the reader stays at ~130 MB (measured, pyarrow 27).
+    pf = pq.ParquetFile(path, pre_buffer=False)
     for batch in pf.iter_batches(columns=[text_key], batch_size=1024):
         yield from batch.column(0).to_pylist()
 

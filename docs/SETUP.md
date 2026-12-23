@@ -38,12 +38,13 @@ only in `~/.kaggle/access_token`, never in the repo). Everything a kernel needs 
 | `kamal2026/tinygpt-code` | `src/ configs/ scripts/ tests/ pyproject.toml` + the 16k tokenizer | `kaggle datasets version -p <staging folder> -m "<message>" -r tar` after every code change |
 | `kamal2026/tinygpt-tinystories` | 16k-vocab uint16 shards + `meta.json` (380M training tokens) | rarely |
 | `kamal2026/tinygpt-tinystories-8k`, `-32k` | the same corpus tokenized with 8k / 32k vocabularies (Phase 6 tokenizer ablation) | rarely |
+| `kamal2026/tinygpt-mix16k` | the Phase 8 data: TinyStories + FineWeb-Edu shards (1.18B training tokens, 24 files, a validation set per source), `meta.json` and the `tokenizer.json` that made them (2.3 GB) | once |
 
 Kernels (one folder each under `notebooks/`, with a `kernel-metadata.json`; GPU on, internet off):
 
 | Folder | Kernel | What it does |
 |---|---|---|
-| `notebooks/kaggle/` | `tinygpt-train` | one real training run, 1 or 2 GPUs (`torch.distributed.run`), resumes from the previous session's output |
+| `notebooks/kaggle/` | `tinygpt-train` | the Phase 8 main run (`configs/main.yaml`), 1 or 2 GPUs (`torch.distributed.run`); edit `MAX_MINUTES` per session, and it resumes from the previous session's output |
 | `notebooks/kaggle_bench/` | `tinygpt-bench` | short benchmarks and the GPU tests (`tests/test_gpu.py`) with synthetic tokens |
 | `notebooks/kaggle_sweep/` | `tinygpt-sweep` | a list of sweep specs (`configs/sweeps/*.yaml`), one training run per GPU, two at a time |
 

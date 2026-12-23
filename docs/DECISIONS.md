@@ -302,3 +302,173 @@ the stage D design runs every optimizer once on each GPU. (3) Plan an equal-time
 one: `adamw-t111` was sized for a 0.90x Muon and so trained 8% longer than Muon (the comparison stayed conservative, but its
 tokens were wasted). (4) A grid has to bracket the optimum: in stage B the best Muon rate sat on the lowest grid point at
 widths 256 and 384, which cost a second stage to extend (`sweep_report.py --optimum` flags an optimum on the edge).
+
+### D-017: Phase 7: one architecture variant, a mixture of experts, and three left out (Accepted, 2026-12-23)
+**Context.** Phase 7 was four variants (MLA, DeepSeekMoE, MTP, sliding-window attention) and an ablation table. Kamal cut it ("we
+are doing testing so much time than the actual training itself") and approved this plan: build the MoE on the laptop with a few
+seconds-long tests, run one Kaggle pilot of under an hour against the dense model, then start the main run. MLA, MTP and
+sliding-window attention get a study note (docs/learning/07-*.md) and no code. The pilot, not an ablation table, decides whether
+the main run is a MoE (the rule was fixed before it ran, see the end of this entry).
+
+**The layer** (`src/tinygpt/model/moe.py`, flag `model.mlp=moe`, fields `moe_*` in `ModelConfig`).
+- **Layout, DeepSeekMoE (Dai et al. 2024):** one always-on shared expert (hidden width 256) and 16 fine-grained routed experts
+  (hidden width 128), the top 6 per token, every expert a SwiGLU. The active hidden width is 256 + 6 x 128 = 1,024, the dense
+  layer's `ffn_dim`, so the active parameters and the FLOPs per token match the dense model (18.93M against 18.88M; the
+  difference is the router) while the total is **30.73M**. Fine-grained experts give a token many more combinations (C(16,6) =
+  8,008 against 16 choices for one expert out of 16), and the shared expert holds what every token needs, so the routed experts
+  need not each learn it again. Whether that pays at 19M parameters is exactly what the pilot measures.
+- **Router, DeepSeek-V3:** sigmoid scores, computed in fp32 with autocast off (a hard top-k decision on fp16 scores would tie often
+  and make eager and compiled runs disagree). The top-k is chosen on `score + bias`; the gate weights are the *unbiased* scores of
+  the chosen experts divided by their sum, so balancing steers *which* experts run, never *how much* they count. No routed scale
+  factor (1.0).
+- **Load balancing without a loss (Wang et al. 2024, DeepSeek-V3):** `bias` is a buffer, not a parameter (a checkpoint keeps it,
+  the optimizer never sees it). After each optimizer step, per layer, `bias += 0.001 * sign(mean_load - load)`: an expert that
+  got more than its share becomes less attractive, an idle one more. The counts are summed over the GPUs (one tiny all-reduce
+  per step) so every rank applies the same bias. There is no balance term in the loss, so nothing pulls against the language
+  gradient. Test: an imposed imbalance (bias 0.3 on one expert, step 0.005) falls from the busiest expert at 2.59x its fair share
+  to 1.05x in 100 steps.
+- **Static shapes through a capacity (GShard / Switch Transformer):** each expert processes exactly `ceil(1.25 x tokens x 6 / 16)`
+  slots in training. The tokens are scattered into an `(experts, slots, d)` buffer, the three SwiGLU matrices run as three
+  `torch.bmm`s, and the results are gathered back, so `torch.compile` sees fixed shapes and there is no sort, no `bincount` and
+  no data-dependent size. An expert asked for more than its capacity drops its *latest* arrivals: their output from that expert
+  is 0 and they keep the residual stream, the shared expert and their other experts. Causality: whether a token is dropped
+  depends only on tokens *before* it in the flattened batch, never on later ones.
+- **Evaluation, `no_grad` and cached decoding never drop** (capacity = the number of tokens). Otherwise a one-token decode step
+  would never drop while the full forward could, and the KV-cache test (cached decoding equals the full forward) would fail.
+  Training logs `moe_max_load` (busiest expert / fair share) and `moe_drop` (share of assignments dropped) every logging interval.
+- **Optimizers:** every expert and the shared expert is an ordinary 2-D `Linear`, so Muon takes each matrix as it is (each expert
+  orthogonalized on its own, equal-shaped ones stacked by the `foreach` path). The 16 x 384 router goes to AdamW with the
+  embedding and the norm gains (`ADAM_ONLY_SUFFIXES`): it is a classifier, not a hidden map. This choice was not ablated.
+- The residual-scaled initialization rule now matches any weight called `w_down` (the dense model's init is bit-identical).
+
+**Not done, and why.** The router z-loss of ST-MoE (the sigmoid scores are bounded in (0, 1), so there is no logit blow-up to
+penalize, and a loss term would need an auxiliary-loss path through `torch.compile`); DeepSeek-V3's sequence-wise balance loss
+(the bias alone is the whole mechanism here); a dense first layer; tuning the capacity factor, the bias step or a routed scale;
+expert parallelism (every GPU holds all experts). **MLA, MTP and sliding-window attention are not built:** the KV cache is
+already 4.0 KiB per token with two KV heads and an MLA cache at DeepSeek's proportions (a 256-wide latent plus a 32-wide RoPE key
+per layer) would be 4.5 KiB; a multi-token head adds 43% to the matmul work because the 16k-vocabulary head is a third of it
+and models this small usually lose; and a window over a 1,024-token context has nothing to save. Numbers in docs/learning/07-*.md.
+
+**Verification.** `tests/test_moe.py` (8 tests, 3 s on the CPU): the batched layer equals a token-by-token reference with and
+without capacity drops, including the load and drop counters; evaluation never drops even when every token picks the same
+experts; the bias undoes an imposed imbalance; gradients reach the router, the experts and the shared expert while the bias is
+not a parameter; parameter counts, active counts and the `ffn_dim` label; cached decoding equals the full forward; the router
+is on AdamW and the experts on Muon; a short training run logs the MoE columns, balances and resumes bit for bit. Two GPU tests
+on a T4 (`tests/test_gpu.py -k moe`): fp16 and `torch.compile` match the fp32 eager gradient to cosine 0.99999, and Muon with fp16
+Newton-Schulz and compile fits a batch (loss 9.78 -> 2.95 in 15 steps). The full suite now passes 216 tests on the laptop (8 GPU tests skip there).
+
+**What it costs (measured, docs/EXPERIMENTS.md, Phase 7).** 1.55x per token (57.9k against 90.0k tokens/s on one T4, 13.5% against
+20.9% MFU, 5.2 against 3.7 GB), because the dispatch is memory-bound gathers and scatters and each expert's matmul is only
+384 x 128. At the Phase 6 equal-time slope that is worth 0.023 bpb, so a MoE must be better than about 0.03 bpb to pay for itself.
+
+**The rule for the pilot, fixed before it ran.** Two MoE runs (seeds 1337 and 1338) at 100M tokens, on the recipe and the
+schedule of the two dense stage-D2 runs (val bpb 0.5352 and 0.5352). The main run uses the MoE only if its mean beats the dense
+mean by more than the noise (about 0.006) *after* counting the 1.55x slowdown, i.e. only if it reaches about 0.505. Otherwise the
+main run is dense. Either way Phase 7 ends with that single comparison, and the documents say so: **the MoE is adopted or
+rejected on one pair of runs at one budget (100M tokens), not on an ablation.**
+
+**Outcome (Kaggle pilot, 37.5 minutes, docs/EXPERIMENTS.md "The pilot").** Val bpb at 100M tokens: MoE **0.5208 and 0.5214**, dense **0.5352
+and 0.5352**: the MoE is **0.0141 better at equal tokens (-2.6%, 4.7 standard errors)**, with the gap flat from 40% of the run on. It also
+cost more per token: 1.18x to 1.35x on the two GPUs of the pilot (57.8k and 58.8k tokens/s against 77.8k and 69.7k), 1.55x in the bench.
+Counted at 0.037 bpb per doubling of tokens, that slowdown is worth 0.009 to 0.0235 bpb to the dense model, so the MoE's net advantage at
+equal time is **+0.005 at best and -0.009 at worst, against a bar of 0.006: the rule is not met, and the main run is dense.** The
+balancer worked (drops 18-20% in the first 20 steps, 0.2% after step 300, 0.05% at the end; busiest expert 1.02-1.03x at the end).
+
+**Why dense is also the right call beyond the rule.** The main run is a 1B-token run that the next five phases build on: a dense model has
+no routing state to carry through SFT, DPO and GRPO (the bias buffer, the capacity drops, a router that changes under a small
+fine-tuning batch), its KV-cache decoder and its int8 quantization need no expert gather, and it trains 1.2x to 1.5x faster, which in
+Kaggle hours is the budget that limits this project. A dense 1B-token run takes about two hours; the MoE would take two and a half to three.
+
+**What is left open, and kept.** The layer, its flag (`model.mlp=moe`), its 8 + 2 tests and the pilot spec stay in the library, so the
+comparison can be repeated at a larger budget or on web text, or after a faster dispatch (cast to fp16 before the scatter, fewer and larger
+experts): a MoE at 1.2x cost would clear the bar on the pilot's numbers. The conclusion is "not worth its cost for this model at this
+budget on this evidence", not "MoE does not work".
+
+### D-018: Phase 8: the data, the tokenizer, the mix and the main run's settings (Accepted, 2026-12-23)
+**Context.** Kamal approved the main pre-training run on 2026-12-23 ("yes, go ahead"): a new 16k tokenizer trained on a TinyStories +
+FineWeb-Edu mix, one FineWeb-Edu file, about 1B tokens on the Phase 6 recipe, 2 x T4 with resume between sessions, and a cap of 6 Kaggle
+session hours for the benchmark, the MoE pilot and the main run together. The Phase 6 results were measured on TinyStories only
+(D-016, "what is not settled" 1); Kamal asked for less testing and more training, so no new sweep precedes the run.
+
+**Data** (all of it on the laptop, `D:\tinygpt_data`; raw files are not in the repository).
+| Source | Raw documents | Kept | Train tokens | Val tokens | Bytes per token |
+|---|---|---|---|---|---|
+| TinyStories (full train file, 1.6 GB of text) | 2,119,489 | 1,799,240 (320,239 exact duplicates, 7 too short, 3 repeated-line) | 385,120,596 | 1,958,922 | 4.121 |
+| FineWeb-Edu, file `sample/10BT/000_00000.parquet` (2.15 GB parquet, 3.36 GB of text) | 726,000 | 723,851 (1,487 exact duplicates, 662 over 100,000 characters) | 791,915,982 | 3,935,423 | 4.219 |
+| **Mix** | 2,523,091 | | **1,177,036,578** (32.7% / 67.3%) | 5,894,345 | 4.187 |
+
+The same cleaning as Phase 2 (NFC, control characters, length and character-mix filters, exact de-duplication, no near-deduplication); the
+validation split is by document hash (0.5%), so it is stable. FineWeb-Edu is the quality-filtered educational slice of Common Crawl
+(Penedo et al. 2024); one file of its `sample/10BT` subset gives 0.79B tokens with our tokenizer, which with the stories is enough for a 1B-token run at under one pass.
+
+**Tokenizer: a new byte-level BPE, 16,384 tokens, trained on the mix.** Sample: 150 MB (50 MB of stories, 56,353 documents, and 100 MB of web text,
+21,276 documents; normalized and quality-filtered, joined by `<|endoftext|>`), 61 s on the laptop. On held-out text it compresses the web
+text to 4.244 bytes per token against 3.509 for the TinyStories-only tokenizer (**17.3% fewer tokens for the same text**) and the
+stories to 4.099 against 4.151 (1.3% more tokens). Same vocabulary size as before, so the model's shape is unchanged. The size ablation of
+D-016 (8k, 16k, 32k tie on TinyStories) was not repeated on web text; the web text may prefer a larger vocabulary, and this is not measured.
+The tokenizer is stored in the dataset next to its shards (`tokenizer.json`); `meta.json` carries its fingerprint, and the mix tool refuses
+sources made by different tokenizers.
+
+**The mix: the natural proportions, constant through the run.** Every shard of every source is in one pool and the loader samples windows in
+proportion to shard length, so the stories are 32.7% of what the model sees and the web text 67.3%. Nothing is upsampled. Each source has its
+own validation set, measured at every evaluation (`val_bpb_tinystories`, `val_bpb_fineweb_edu`), because bits per byte on stories and on web
+text differ by a lot and one average would hide which is learning. (As planned, the run also measured a third set, the union, as the
+"primary number"; that was a mistake, see the correction in the Outcome. The headline `val_bpb` is now the per-source values weighted by
+the bytes of the full validation sets.)
+**Dropped:** the "final decay on a higher-quality mix" of the original plan (a data switch inside the decay phase is a loader change that no
+test or ablation backs). The WSD snapshot at step 12,208 (the end of the stable phase) keeps the option: a decay branch with another mix can be
+run from it later.
+
+**Settings** (`configs/main.yaml`; nothing tuned on the mix).
+| Setting | Value | Where it comes from |
+|---|---|---|
+| Model | the dense 18.88M of Phase 3 (d384, 8 layers, GQA 6/2, SwiGLU 1,024, tied 16,384 embedding) | the MoE was not adopted (D-017) |
+| Tokens | **1.0B** (15,260 steps of 65,536 tokens; 0.85 passes over the mix, windows drawn at random) | Kamal's plan; about 53 tokens per parameter, 2.7x the Chinchilla ratio, on purpose: small models are trained past it to be cheaper to run |
+| Optimizer | Muon on the hidden matrices (spectral scale, fp16 Newton-Schulz, `foreach`) + AdamW on the embedding and norm gains | D-016 |
+| Muon rate | **0.008** | 0.007 at 32k tokens per step; the fitted best rate grows as batch^0.33, so 0.0088 at 65k; 0.008 is a cautious step towards it, inside the flat region of the rate curve (Table 1a) |
+| AdamW rate | **2.5e-3** | 2e-3 at 32k; scaled the same way, cautiously |
+| Schedule | WSD, warmup 200 steps (13M tokens), linear decay over the last 20% (3,052 steps = 200M tokens), weight decay 0.1, clip 1.0 | D-016; the warmup is longer than at 100M tokens because the data and the batch are new |
+| Batch | 16 sequences x 2 GPUs x 2 accumulation steps = 65,536 tokens | the base run's batch; the critical batch size grows with the budget (D-016) |
+| Evaluation | every 1,000 steps, 1.6M fixed tokens (100 micro-batches) per set: each source's own set (the run also read the union set, see the Correction in the Outcome) | |
+| Checkpoints | `last.pt` every 500 steps (+ the previous one), `snap_12208.pt` | exact resume, WSD branching |
+
+**Operation.** The run is split over sessions of the `tinygpt-train` kernel (`notebooks/kaggle/train_kaggle.py`, `MAX_MINUTES` per session), each
+continuing the last one's `last.pt`. Kaggle shows no log while a kernel runs, so the first session is a **20-minute check** of about 2,000
+steps (loss falling, no skipped fp16 steps, tokens/s, the first two evaluations): a wrong learning rate would cost 20 minutes, not two
+hours. **Budget:** benchmark 0.09 h + pilot 0.63 h (37.5 min of kernel time plus start-up) leave about 5.2 of the 6 h for the main run, which
+needs about 2 h plus the check and the start-ups of each session.
+
+**Accepted risks, said plainly.** (1) The Muon and AdamW rates, the batch and the 20% decay are extrapolated from TinyStories runs of 25M-100M
+tokens to a web-heavy mix and 1B tokens. (2) The tokenizer size was not re-ablated. (3) Web text is hard for 19M parameters: expect the web
+loss to stay far above the stories' (the per-source curves show how far), and expect the model to be a fluent storyteller and a weak
+knowledge source. (4) One seed, one run: there is no noise estimate for the final number, only the Phase 6 yardstick (0.003 per run).
+(5) Kaggle kernels show no live log, so a problem is seen only at the end of a session.
+
+**Outcome (two sessions of the `tinygpt-train` kernel, 2.31 h of kernel time; docs/EXPERIMENTS.md "Phase 8").** The run finished: 15,260 steps,
+**1,000,079,360 tokens**. Final validation, in bits per byte on each source's own set: **TinyStories 0.5329, FineWeb-Edu 1.1620**. Their mix
+average (weighted by validation bytes) is 0.9562, which is 2.775 nats per token, against a training loss of 2.78 over the last ten logs: the
+model does not overfit at 0.85 passes. The decay (the last 20%) took 0.078 off the stories (-12.7%) and 0.102 off the web text (-8.1%) compared
+with step 12,000. Nothing went wrong in training: no divergence, 8 skipped fp16 steps in 15,260 (0.05%), gradient norm 0.31 to 0.59 after step
+500. So risk 1 did not materialize as a failure; whether other rates would have scored lower was not tested. Speed: 140.5k tokens/s in session 1
+and 136.6k in session 2 (MFU about 16% on two T4s). The Kaggle total for the benchmark, the pilot and the main run is **3.03 of the 6 h**.
+
+Risks 3 and 4 are what the run shows. The web loss is far above the stories' (1.162 against 0.533 bits per byte), and the samples are coherent
+stories and fluent, mostly wrong web text. The stories-only run of Phase 4 scored 0.486 on the same validation documents (the split is by
+document hash, so they are the same documents) with 380M story tokens and AdamW; the mix reaches 0.533 with 327M story tokens and the better
+optimizer, so sharing 19M parameters with web text seems to cost the stories about 0.05 bits per byte (10%). That is a comparison across two
+recipes, not a controlled test.
+
+**Correction: the headline `val_bpb` of this run is not the mix's.** The plan above had the trainer evaluate the union validation set as the
+"primary number". The evaluation reads a set front to back and takes `eval_steps` micro-batches, and the union lists the stories' file first, so
+its 1.6M tokens were all TinyStories, divided by the mix's bytes per token (4.187) instead of the stories' (4.121). The `val_bpb` and `val_loss`
+columns of this run's `metrics.csv`, and `final_val_bpb`, `best_val_bpb` and `val_curve` of its `result.json`, are therefore the TinyStories
+numbers times 0.98422 (final: 0.5245 against 0.5329), and say nothing about the web text. It showed when I tabulated the run: the "overall"
+number was lower than both sources, which no average can be. Training and the two per-source columns were not affected, and all the numbers
+above come from the per-source columns. The trainer now combines the per-source values by validation bytes for a mix and no longer reads the
+union (`tests/test_mix.py` checks the formula and fails on the old code). The code that the Kaggle dataset `tinygpt-code` holds still has the
+old trainer: version it again before the next run on a mix.
+
+**What stays open (said plainly).** One seed and one run, so no noise estimate for the final numbers beyond Phase 6's 0.003. No stories-only
+control at the same recipe and token count, so the cost of the web text to the stories is an estimate. The recipe was not tuned on the mix. The
+data-switch idea for the decay stayed dropped. The web validation numbers are on the first 1.6M tokens (42%) of its validation set and the
+stories' on 84% of theirs; the windows are fixed, so the curves are comparable, but the absolute level has some sampling error.
