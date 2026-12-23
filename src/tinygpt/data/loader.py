@@ -113,12 +113,13 @@ class PrefetchLoader:
 
     def _worker(self, step: int) -> None:
         while not self._stop.is_set():
-            x, y = self.shards.get_batch(self.batch_size, self.seq_len, self.seed, step)
+            # (x, y) for pre-training; SFT data adds a third tensor, the segment ids
+            batch = self.shards.get_batch(self.batch_size, self.seq_len, self.seed, step)
             if self._pin:  # page-locked memory allows an asynchronous host→GPU copy
-                x, y = x.pin_memory(), y.pin_memory()
+                batch = tuple(t.pin_memory() for t in batch)
             while not self._stop.is_set():
                 try:
-                    self._q.put((x, y), timeout=0.1)
+                    self._q.put(batch, timeout=0.1)
                     break
                 except queue.Full:
                     continue
@@ -127,10 +128,10 @@ class PrefetchLoader:
     def __iter__(self) -> PrefetchLoader:
         return self
 
-    def __next__(self) -> tuple[torch.Tensor, torch.Tensor]:
-        x, y = self._q.get()
+    def __next__(self) -> tuple[torch.Tensor, ...]:
+        batch = self._q.get()
         self.step += self.stride
-        return x.to(self.device, non_blocking=True), y.to(self.device, non_blocking=True)
+        return tuple(t.to(self.device, non_blocking=True) for t in batch)
 
     def close(self) -> None:
         self._stop.set()

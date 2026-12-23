@@ -13,6 +13,11 @@ identical on 1 or N GPUs and a checkpoint resumes on any number of GPUs.
 
 Resume is exact: model, optimizer and scaler state come from the checkpoint, and the loader
 restarts at ``step * grad_accum_steps`` (batches are a pure function of (seed, index)).
+
+Supervised fine-tuning (Phase 9) runs through the same loop with ``data.kind: sft``: batches are
+packed conversations ``(x, y, segment_ids)`` whose ``y`` is -100 outside the assistant's turns,
+weights can start from a pre-trained checkpoint (``train.init_from``), and the loss is averaged
+over TARGETS rather than over micro-batches (see the step loop).
 """
 
 from __future__ import annotations
@@ -30,8 +35,10 @@ import torch
 from tinygpt.config import Config, save_config
 from tinygpt.data.loader import PrefetchLoader, TokenShards
 from tinygpt.model import GPT
+from tinygpt.model.loss import IGNORE_INDEX
 from tinygpt.model.moe import summarize_stats
 from tinygpt.optim import LossScaler, build_optimizer, lr_at
+from tinygpt.posttrain.sft_data import SFTData
 from tinygpt.training.checkpoint import (
     find_resume_checkpoint,
     load_checkpoint,
@@ -54,23 +61,27 @@ from tinygpt.utils.repro import seed_everything
 
 
 @torch.no_grad()
-def evaluate(model, val: TokenShards, cfg: Config, device, amp_dtype) -> float:
+def evaluate(model, val: TokenShards | SFTData, cfg: Config, device, amp_dtype) -> float:
     """Mean cross-entropy (nats/token) over a fixed set of validation windows
-    (``train.eval_steps`` micro-batches; 0 = the whole validation set)."""
+    (``train.eval_steps`` micro-batches; 0 = the whole validation set).
+
+    SFT batches ``(x, y, segment_ids)`` carry very different numbers of trained targets, so the
+    mean there is over targets (each batch weighs as many as it holds), not over batches."""
     model.eval()
     total, n = 0.0, 0
     batches = val.eval_batches(
         cfg.train.micro_batch_size, cfg.model.seq_len, cfg.train.eval_steps or None
     )
-    for x, y in batches:
-        x, y = x.to(device), y.to(device)
+    for batch in batches:
+        x, y, *extra = (t.to(device) for t in batch)
         ctx = (
             torch.autocast(device.type, dtype=amp_dtype) if amp_dtype else contextlib.nullcontext()
         )
         with ctx:
-            _, loss = model(x, y)
-        total += loss.item()
-        n += 1
+            _, loss = model(x, y, segment_ids=extra[0]) if extra else model(x, y)
+        weight = int((y != IGNORE_INDEX).sum()) if extra else 1
+        total += loss.item() * weight
+        n += weight
     model.train()
     return total / max(n, 1)
 
@@ -102,8 +113,13 @@ def _train(cfg: Config, data_dir: str | Path | None, log: bool, ctx: DistContext
     if ctx.is_main:
         save_config(cfg, run_dir / "config.yaml")
 
-    train_shards = TokenShards(data_dir or Path(cfg.data.data_dir) / cfg.data.dataset, "train")
-    val_shards = TokenShards(train_shards.data_dir, "val")
+    is_sft = cfg.data.kind == "sft"
+    dataset_cls = SFTData if is_sft else TokenShards
+    train_shards = dataset_cls(data_dir or Path(cfg.data.data_dir) / cfg.data.dataset, "train")
+    # (an SFT folder has one validation set per source, and no union set)
+    val_shards = (
+        None if train_shards.meta.get("val_sets") else dataset_cls(train_shards.data_dir, "val")
+    )
     if train_shards.meta["vocab_size"] != m.vocab_size:
         raise ValueError(
             f"data was tokenized with vocab_size={train_shards.meta['vocab_size']} "
@@ -114,7 +130,7 @@ def _train(cfg: Config, data_dir: str | Path | None, log: bool, ctx: DistContext
     # log shows how each source is learned: bits per byte of stories and of web text differ a lot.
     source_vals = {
         name: (
-            TokenShards(train_shards.data_dir, f"val_{name}"),
+            dataset_cls(train_shards.data_dir, f"val_{name}"),
             train_shards.meta[f"val_{name}"]["bytes_per_token"],
         )
         for name in train_shards.meta.get("val_sets", [])
@@ -142,6 +158,12 @@ def _train(cfg: Config, data_dir: str | Path | None, log: bool, ctx: DistContext
         step = ck["step"]
         if log:
             print(f"resumed from {ckpt_path} at step {step}")
+    elif t.init_from:  # fine-tuning: pre-trained weights, but a fresh optimizer and step 0
+        if not Path(t.init_from).is_file():
+            raise FileNotFoundError(f"train.init_from: no checkpoint at {t.init_from}")
+        model.load_state_dict(load_checkpoint(t.init_from, map_location=device)["model"])
+        if log:
+            print(f"initialised the weights from {t.init_from}")
     if ctx.active:
         broadcast_parameters(model)  # every rank starts from rank 0's weights
 
@@ -202,15 +224,34 @@ def _train(cfg: Config, data_dir: str | Path | None, log: bool, ctx: DistContext
                 # AdamW groups use ``lr`` itself, so plain-AdamW runs are bit-identical to before.)
                 g["lr"] = lr if base == cfg.optim.lr else base * (lr / cfg.optim.lr)
 
-            for _ in range(local_accum):
-                x, y = next(loader)
+            if is_sft:
+                # Each micro-batch's loss is a mean over ITS trained targets, and those counts
+                # differ from batch to batch (a story-heavy batch has many more than a tool-call
+                # one). Weighting every micro-batch equally would give a target in a sparse batch
+                # more pull than one in a dense batch; weighting it by its share of the step's
+                # targets, over ALL ranks, makes the gradient exactly the mean over targets.
+                micro = [next(loader) for _ in range(local_accum)]
+                counts = [(b[1] != IGNORE_INDEX).sum() for b in micro]
+                all_targets = torch.stack(counts).sum().float()
+                if ctx.active:
+                    all_reduce_inplace(all_targets)
+                shares = [c / all_targets.clamp(min=1) for c in counts]
+            for k in range(local_accum):
                 amp_ctx = (torch.autocast(device.type, dtype=amp_dtype)
                            if amp_dtype else contextlib.nullcontext())  # fmt: skip
-                with amp_ctx:
-                    _, loss = fwd(x, y)
-                # divide by the GLOBAL micro-batch count so that summing over ranks = the mean
-                (scaler.scale_loss(loss) / t.grad_accum_steps).backward()
-                loss_acc = loss_acc + loss.detach() / t.grad_accum_steps
+                if is_sft:
+                    x, y, seg = micro[k]
+                    with amp_ctx:
+                        _, loss = fwd(x, y, segment_ids=seg)
+                    (scaler.scale_loss(loss) * shares[k]).backward()
+                    loss_acc = loss_acc + loss.detach() * shares[k]
+                else:
+                    x, y = next(loader)
+                    with amp_ctx:
+                        _, loss = fwd(x, y)
+                    # divide by the GLOBAL micro-batch count so that summing over ranks = the mean
+                    (scaler.scale_loss(loss) / t.grad_accum_steps).backward()
+                    loss_acc = loss_acc + loss.detach() / t.grad_accum_steps
             loss_n += 1
 
             if ctx.active:

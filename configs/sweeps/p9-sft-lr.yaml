@@ -1,0 +1,20 @@
+# Phase 9: which learning rate for supervised fine-tuning? Four Muon peak rates, a factor 2 apart, each with
+# its AdamW rate at the pre-training ratio (muon_lr / lr = 3.2). The pre-training peak was 0.008 / 0.0025,
+# so the top value is above it on purpose: the best rate should sit inside the range, not at an edge.
+# Each run IS a complete SFT run (3 epochs of sft16k, the same 16-row global batch as the 2-GPU config:
+# one GPU runs all 16 rows), so the best one is the SFT model; nothing is trained a second time.
+# Same data order in every run (a batch is a function of seed and step): only the rate differs.
+#
+# Launched by notebooks/kaggle_sft/sft_kaggle.py, which sets train.init_from and data.data_dir.
+# Read it: python scripts/sweep_report.py <dir>/p9-sft-lr --sort
+name: p9-sft-lr
+base: configs/sft.yaml
+common:
+  - train.micro_batch_size=16
+  - train.grad_accum_steps=1
+grid:
+  lr:
+    muon0.0015: [optim.muon_lr=0.0015, optim.lr=0.00047]
+    muon0.003: [optim.muon_lr=0.003, optim.lr=0.00094]
+    muon0.006: [optim.muon_lr=0.006, optim.lr=0.0019]
+    muon0.012: [optim.muon_lr=0.012, optim.lr=0.0038]

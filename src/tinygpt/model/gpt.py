@@ -14,14 +14,13 @@ import math
 from collections.abc import Callable
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from tinygpt.config import ModelConfig
-from tinygpt.model.attention import Attention
+from tinygpt.model.attention import Attention, segment_causal_mask, segment_positions
 from tinygpt.model.kv_cache import KVCache
-from tinygpt.model.loss import chunked_cross_entropy, softcap_logits
+from tinygpt.model.loss import chunked_cross_entropy, masked_cross_entropy, softcap_logits
 from tinygpt.model.mlp import make_mlp
 from tinygpt.model.moe import MoE
 from tinygpt.model.norm import RMSNorm
@@ -38,8 +37,8 @@ class Block(nn.Module):
         self.mlp_norm = RMSNorm(cfg.d_model, cfg.norm_eps)
         self.mlp = make_mlp(cfg)
 
-    def forward(self, x, rope, cache=None, layer_idx=0, start_pos=0):
-        x = x + self.attn(self.attn_norm(x), rope, cache, layer_idx, start_pos)
+    def forward(self, x, rope, cache=None, layer_idx=0, start_pos=0, positions=None, mask=None):
+        x = x + self.attn(self.attn_norm(x), rope, cache, layer_idx, start_pos, positions, mask)
         return x + self.mlp(self.mlp_norm(x))
 
 
@@ -124,12 +123,16 @@ class GPT(nn.Module):
         targets: torch.Tensor | None = None,
         cache: KVCache | None = None,
         last_only: bool = False,
+        segment_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """idx: (B, T) token ids. Returns (logits, loss).
 
-        targets: (B, T) next-token ids → mean cross-entropy loss (computed in fp32).
+        targets: (B, T) next-token ids → mean cross-entropy loss (computed in fp32). A target of
+                 -100 is skipped and the mean is over the rest (SFT trains on the answer only).
         cache:   if given, ``idx`` holds only the NEW tokens; positions continue from cache.length.
         last_only: return logits of the final position only (cheap decoding).
+        segment_ids: (B, T), packed training rows: tokens with equal ids belong to one conversation.
+                 Attention stays inside a segment and RoPE restarts at 0 in each (training only).
 
         With ``cfg.ce_chunk_tokens > 0`` and targets given, the loss is computed chunk by chunk and
         the returned ``logits`` is None (the full logits are never built).
@@ -139,13 +142,23 @@ class GPT(nn.Module):
         if start_pos + t > self.cfg.seq_len:
             raise ValueError(f"sequence length {start_pos + t} exceeds seq_len={self.cfg.seq_len}")
 
+        positions = mask = None
+        if segment_ids is not None:
+            if cache is not None:
+                raise ValueError(
+                    "segment_ids (packed training rows) cannot be used with a KV cache"
+                )
+            positions, mask = segment_positions(segment_ids), segment_causal_mask(segment_ids)
+
         x = self.tok_emb(idx)
         recompute = self.cfg.checkpoint_blocks and self.training and cache is None
         for i, block in enumerate(self.blocks):
             if recompute and torch.is_grad_enabled():
-                x = checkpoint(block, x, self.rope, None, i, 0, use_reentrant=False)
+                x = checkpoint(
+                    block, x, self.rope, None, i, 0, positions, mask, use_reentrant=False
+                )
             else:
-                x = block(x, self.rope, cache, i, start_pos)
+                x = block(x, self.rope, cache, i, start_pos, positions, mask)
         if cache is not None:
             cache.length = start_pos + t
         x = self.final_norm(x)
@@ -162,10 +175,8 @@ class GPT(nn.Module):
 
         loss = None
         if targets is not None:
-            flat = logits.float().reshape(-1, logits.size(-1))
-            loss = F.cross_entropy(flat, targets.reshape(-1))
-            if self.training and self.cfg.z_loss > 0:
-                # z-loss (PaLM, Chowdhery et al. 2022): penalize log(Z)² where Z = Σ exp(logit).
-                # Stops logits drifting to huge values (a classic fp16 / late-training instability).
-                loss = loss + self.cfg.z_loss * torch.logsumexp(flat, dim=-1).pow(2).mean()
+            # z-loss (PaLM, Chowdhery et al. 2022): penalize log(Z)² where Z = Σ exp(logit).
+            # Stops logits drifting to huge values (a classic fp16 / late-training instability).
+            z = self.cfg.z_loss if self.training else 0.0
+            loss = masked_cross_entropy(logits.float(), targets, z)
         return logits, loss

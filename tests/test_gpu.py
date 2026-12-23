@@ -222,3 +222,40 @@ def test_moe_training_step_reduces_loss_with_muon_fp16_and_compile():
     assert losses[-1] < losses[0] - 1.0
     assert scaler.skipped_steps == 0
     assert any(m.bias.abs().max() > 0 for m in model.moe_layers())  # the balancer ran
+
+
+def test_packed_sft_batch_matches_eager_under_fp16_and_compile():
+    """SFT's extra inputs (segment ids, masked targets) go through compile and fp16 faithfully, and
+    inside the compiled model a conversation still gets the logits it would get alone."""
+    if torch.cuda.get_device_capability() < (7, 0):
+        pytest.skip("torch.compile needs compute capability >= 7.0")
+    model, x, y = _model_and_batch()
+    t = x.shape[1]
+    seg = torch.zeros_like(x)
+    for k, (a, b) in enumerate([(0, t // 4), (t // 4, t // 2), (t // 2, 7 * t // 8)], start=1):
+        seg[:, a:b] = k  # three conversations per row, then padding
+    keep = (torch.rand(x.shape, generator=torch.Generator().manual_seed(1)) < 0.5).cuda()
+    y = torch.where(keep & (seg > 0), y, torch.full_like(y, -100))  # train on about half of them
+
+    compiled = torch.compile(model)
+
+    def eager_fwd(a, b):
+        return model(a, b, segment_ids=seg)
+
+    def comp_fwd(a, b):
+        return compiled(a, b, segment_ids=seg)
+
+    _, g32 = _loss_and_grad(eager_fwd, model, x, y, None)  # the fp32 "truth"
+    le, ge = _loss_and_grad(eager_fwd, model, x, y, torch.float16)
+    lc, gc = _loss_and_grad(comp_fwd, model, x, y, torch.float16)
+    print(f"packed batch: loss eager {le:.5f} compiled {lc:.5f} | cosine to fp32: eager "
+          f"{_cosine(ge, g32):.6f} compiled {_cosine(gc, g32):.6f}")  # fmt: skip
+    assert abs(lc - le) / le < 5e-3
+    assert _cosine(gc, g32) > _cosine(ge, g32) - 0.005 and _cosine(ge, gc) > 0.98
+
+    model.eval()
+    with torch.no_grad():
+        packed, _ = compiled(x, segment_ids=seg)
+        a, b = t // 4, t // 2  # the second conversation, which RoPE must treat as starting at 0
+        alone, _ = model(x[:, a:b])
+    assert torch.allclose(packed[:, a:b], alone, atol=2e-3)

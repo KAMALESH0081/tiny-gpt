@@ -1,0 +1,18 @@
+# Phase 9, second sweep: the first one (p9-sft-lr) found the best Muon peak rate at its lowest value
+# (0.0015), and validation loss was lowest after epoch 2 of 3. So: the best rate again and half of it,
+# both with a 2-epoch schedule (1089 steps; the cosine decay now ends at epoch 2, not just truncated).
+# Rates keep the pre-training AdamW ratio (muon_lr / lr = 3.2). Same data order as before.
+# Each run is a complete SFT run: the best of all six runs (both sweeps) is the SFT model.
+#
+# Launched by notebooks/kaggle_sft/sft_kaggle.py, which sets train.init_from and data.data_dir.
+# Read it: python scripts/sweep_report.py <dir>/p9b-sft-lr --sort
+name: p9b-sft-lr
+base: configs/sft.yaml
+common:
+  - train.micro_batch_size=16
+  - train.grad_accum_steps=1
+  - train.max_steps=1089
+grid:
+  lr:
+    muon0.00075: [optim.muon_lr=0.00075, optim.lr=0.00023]
+    muon0.0015: [optim.muon_lr=0.0015, optim.lr=0.00047]

@@ -1,0 +1,32 @@
+# Phase 9 supervised fine-tuning: the Phase 8 base model, taught to follow a chat template, call the
+# four tools and write a story when asked. Data: scripts/prepare_sft.py -> sft16k (8,717 packed rows
+# of 1,025 tokens: tool dialogues + story requests + everyday chat). Loss only on the assistant's
+# turns. The rate and the length below are the winner of the two sweeps (configs/sweeps/p9-sft-lr.yaml,
+# p9b-sft-lr.yaml; D-023 and docs/EXPERIMENTS.md).
+#
+# Start from the pre-trained weights with `train.init_from=<path to the base last.pt>` (the Kaggle
+# launcher finds it by itself). The optimizer starts fresh: the pre-training moments belong to a
+# different loss surface.
+extends: main.yaml
+
+data:
+  kind: sft
+  dataset: sft16k
+
+optim:
+  schedule: cosine      # 2 epochs, not a long stable phase: decay all the way, like the SFT recipes
+  min_lr_ratio: 0.1
+  warmup_steps: 30
+  muon_lr: 0.0015       # 0.2x the pre-training peak: the weights are good, they should move gently
+  lr: 4.7e-4            # AdamW groups: tied embedding / head and norm gains (same 3.2:1 ratio)
+
+train:
+  run_name: sft
+  micro_batch_size: 8   # per GPU; x2 GPUs x accumulation 1 = 16 rows = 16,384 slots per step
+  grad_accum_steps: 2   # GLOBAL count. 16 rows hold about 70 conversations: a normal SFT batch
+  max_steps: 1089       # 2 epochs of 8,717 rows
+  log_interval: 25
+  eval_interval: 272    # four times in the run; every validation set, whole
+  eval_steps: 0
+  ckpt_interval: 250
+  snapshot_steps: []    # (the pre-training config stops a run at the end of its stable phase)

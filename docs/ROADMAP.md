@@ -134,11 +134,20 @@ Run on 2026-12-23 (D-018): the dense 18.88M model, the Phase 6 recipe, a new 16k
 
 ## Part D: Post-training
 
-### Phase 9: SFT ⬜
-- [ ] Chat template with role tokens; loss masked to assistant tokens only
-- [ ] Data: small chat subset + **synthetic tool-calling dialogues** from own generators
-      (calculator, unit converter, search stub, date tool); multi-turn up to 4 exchanges
-- [ ] Packing of short conversations; eval: held-out tool-call format/argument accuracy
+### Phase 9: SFT ✅
+Run on 2026-12-23 (D-019 to D-023): the Phase 8 base model fine-tuned on `sft16k`, six complete runs in two Kaggle sweeps.
+- [x] Chat template with role tokens; loss masked to assistant tokens only (`posttrain/chat.py`, D-020)
+- [x] Data: small chat subset (SmolTalk everyday conversations, 2,260) + **synthetic tool-calling dialogues** from own generators
+      (calculator, unit converter, search stub, date tool; 26,859, multi-turn up to 4 exchanges) + 7,993 story requests (D-019)
+- [x] Packing of short conversations with isolation (97.9% of slots real tokens, against 23.0%); eval: held-out tool-call
+      format/argument accuracy (D-021, D-022)
+- **Deliverable:** SFT model `D:\tinygpt_data\runs\sft\last.pt` (not in git), `configs/sft.yaml`, `scripts/eval_sft.py`, results in
+  docs/EXPERIMENTS.md, Phase 9. Study note: docs/learning/09-sft-and-tool-calling.md.
+- **Result:** the base model writes 0 valid tool calls; the chosen model (Muon 0.0015, 2 epochs) writes **100% valid calls and 99.0% right
+  arguments on seen wordings, 74.9% valid and 66.6% right arguments on held-out wordings** (772 calls); answers report the tool result 99% to
+  100% of the time. All six runs sit within noise on tool accuracy; the learning rate shows in stories and chat loss (lower is better).
+  Caveats: turn-level evaluation on gold histories (the agent loop is Phase 11), one seed per run, held-out bits per byte is lowest after
+  epoch 1, and the 25-point held-out drop means the data's phrasings are the limit. 0.65 Kaggle session hours (about 0.45 + 0.20).
 
 ### Phase 10: Preference & RL ⬜
 - [ ] **DPO** (or SimPO, which needs no reference model and is cheaper) on preference pairs built from SFT samples

@@ -1,1 +1,1 @@
-"""Tool-use agent loop: parse JSON tool calls, run tools, feed results back (Phase 12)."""
+"""Tool-use agent: the four tools (Phase 9) and the loop that runs them (Phase 11)."""

@@ -1,1 +1,1 @@
-"""Post-training: chat template, SFT loss masking, DPO, GRPO (Phases 10, 11)."""
+"""Post-training: chat template, SFT data and packing (Phase 9), DPO and GRPO (Phase 10)."""

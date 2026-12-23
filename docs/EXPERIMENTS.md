@@ -604,6 +604,89 @@ are the stories' number times 0.98422 at every evaluation (final: 0.5245 against
 Use `val_bpb_tinystories` and `val_bpb_fineweb_edu` (valid, unaffected), or the mix average `0.3271 x stories + 0.6729 x web`. The trainer is
 fixed (D-018, Correction) and its test fails on the old code.
 
+## Phase 9: supervised fine-tuning on chat and tool calls (Kaggle 2 x T4)
+
+The Phase 8 base model (18.88M, step 15,260) fine-tuned on `sft16k` (D-019): 8,717 packed rows of 1,025 slots, 37,112 conversations,
+8.75M real tokens (**97.9% of the slots**; one conversation per row would fill 23.0%), 4.51M trained targets, 3.242 bytes per trained token.
+Loss on the assistant's turns only (D-020), token-weighted accumulation (D-021), cosine decay to 10% with 30 warmup steps, 16 rows per step,
+fp16, `torch.compile` (the one packed-row GPU test passed on the T4 first, so the compiled path ran), seed 1337, same data order in every run.
+Muon peak rate and AdamW rate at the pre-training ratio of 3.2. Each run is a complete SFT run on one T4; two ran at the same time.
+
+### Before: the base model (first 20 dialogues of each set, on the laptop's CPU)
+| Set | Bits per byte of the assistant text | Valid tool calls | Right arguments |
+|---|---|---|---|
+| tools (in-distribution) | 2.582 | 0 of 37 | 0 |
+| held-out | 2.563 | 0 of 29 | 0 |
+| stories | 0.611 | | |
+| chat | 1.266 | | |
+
+Twenty dialogues, not the whole sets, because the base model fails every call and each failed turn must be generated (6 minutes on the CPU):
+the stories and chat numbers are not exactly comparable with the "after" columns, which use every dialogue.
+
+### After: six runs, the whole evaluation sets (500 held-out and 445 in-distribution dialogues, 300 stories, 119 chat)
+| Sweep | Muon peak | Epochs | Minutes | Tokens/s | Bits per byte: tools | held-out | stories | chat |
+|---|---|---|---|---|---|---|---|---|
+| p9 | 0.0015 | 3 | 7.7 | 67.3k | 0.013 | 0.053 | 0.485 | 0.711 |
+| p9 | 0.003 | 3 | 8.2 | 62.0k | 0.013 | 0.058 | 0.511 | 0.771 |
+| p9 | 0.006 | 3 | 7.1 | 67.3k | 0.013 | 0.066 | 0.533 | 0.836 |
+| p9 | 0.012 | 3 | 7.7 | 62.1k | 0.013 | 0.071 | 0.561 | 0.912 |
+| p9b | 0.00075 | 2 | 5.7 | 62.2k | 0.013 | 0.058 | **0.439** | **0.657** |
+| **p9b (chosen)** | **0.0015** | **2** | 5.7 | 62.0k | 0.013 | **0.050** | 0.453 | 0.672 |
+
+Tool behaviour of every run (turn by turn on gold histories, greedy decoding; D-022). The first block is the in-distribution set, the second
+the held-out one (phrasings, names and facts that training never uses).
+| Run (Muon, epochs) | Calls: valid | right arguments | same result | exact | Answers report the result | Replies: no call | Dialogues exact |
+|---|---|---|---|---|---|---|---|
+| 0.0015, 3 | 100% | 99.2% | 99.5% | 99.0% | 100% | 100% | 28.8% |
+| 0.003, 3 | 100% | 99.4% | 99.5% | 99.1% | 99.9% | 100% | 31.9% |
+| 0.006, 3 | 100% | 99.4% | 99.4% | 99.1% | 99.9% | 100% | 29.9% |
+| 0.012, 3 | 100% | 99.5% | 99.6% | 99.2% | 99.7% | 100% | 28.1% |
+| 0.00075, 2 | 100% | 99.1% | 99.1% | 98.8% | 100% | 100% | 27.4% |
+| **0.0015, 2** | 100% | 99.0% | 99.2% | 98.7% | 100% | 100% | 27.9% |
+
+| Run (Muon, epochs), held-out | Calls: decided to call | valid | right arguments | same result | exact | Answers report the result | Replies: no call | Dialogues exact |
+|---|---|---|---|---|---|---|---|---|
+| 0.0015, 3 | 77.3% | 75.5% | 67.1% | 67.9% | 67.0% | 97.7% | 59.4% | 13.2% |
+| 0.003, 3 | 76.3% | 75.3% | 67.1% | 67.7% | 67.0% | 96.6% | 80.2% | 15.6% |
+| 0.006, 3 | 75.3% | 74.7% | 64.9% | 65.4% | 64.8% | 96.4% | 68.1% | 15.0% |
+| 0.012, 3 | 73.7% | 72.3% | 64.2% | 64.9% | 64.1% | 96.1% | 65.7% | 15.6% |
+| 0.00075, 2 | 76.0% | 74.7% | 64.1% | 65.2% | 64.0% | 99.7% | 81.2% | 15.2% |
+| **0.0015, 2** | 76.2% | 74.9% | 66.6% | 67.6% | 66.5% | 99.1% | 77.8% | 14.8% |
+
+The held-out set has 772 call turns, 746 answer turns and 207 reply turns. "Valid" = parses, known tool, right argument names; "right
+arguments" and "same result" are checked by running the tool, so equivalent spellings count. "Exact" is the gold turn character for
+character; for a free-text answer, exact is low even when the answer is right (about 39% to 47%), which is why "reports the result" is
+the answer metric.
+
+### What the numbers say
+- **The base model could not do any of it, and every run can**: 0% valid calls before, 99% to 100% on seen wordings and 72% to 76% on unseen
+  ones after. Across the six runs the held-out valid-call rate spans 72.3% to 75.5% (558 to 583 of 772 calls); the standard error of one
+  percentage on 772 calls is about 1.7 points, so only the highest-rate run (0.012) is plausibly worse, and the rest are not separable.
+- **The learning rate shows in the language skills, not in the tool skills.** Stories bits per byte go from 0.439 to 0.561 and chat from
+  0.657 to 0.912 as the rate rises (3-epoch runs), with every tool number flat or worse; the lowest rates keep the base model's writing
+  best. The base model scored 0.611 on the stories set (20 dialogues), against 0.439 to 0.561 now: lower, but it is a different measurement
+  (the base model is scored on text that follows a prompt it never saw, and on 20 of 300 dialogues), so no claim that SFT improved story writing.
+- **Held-out is the real test, and it is a 25-point drop**: 99% right arguments on seen wordings, 67% on unseen ones. The misses read like
+  paraphrase brittleness. Held-out samples from the chosen model: "work out 8 raised to the power 4" gave the expression `8 raised to the
+  power 4` instead of `8 ** 4`; "On what day of the week does 2012-05-22 fall? Thanks!" got the reply "You're welcome!" with no date call;
+  "Talk to you later!" got the "can't help" refusal. Correct: follow-ups that use the previous result ("Okay, now minus 50" ->
+  `4096 - 50`, then "What if I add 4 to it?" -> `4046 + 4`), unit conversion and arithmetic with new phrasing, and chat.
+- **Held-out bits per byte is lowest at the end of epoch 1** (0.044 for Muon 0.0015 at 3 epochs, 0.045 at 2) and rises a little after, as the
+  in-distribution value keeps falling (0.015 -> 0.013): the extra epochs memorise the generator's phrasings. D-023 lists this as open.
+- Samples from the chosen model (greedy, no tools run): "What is 17 times 23?" -> `<|tool_call|>{"name": "calculator", "arguments":
+  {"expression": "17 * 23"}}<|end|>`; "Convert 5 miles to kilometers." -> a `convert` call with `mi` and `km`; "Hi! How are you today?" -> "I'm
+  doing well, thank you! How can I help you today?"; a dragon-bakes story: coherent, repeats a sentence (an 18.9M model).
+
+### Cost
+| Kernel version | What | Session time |
+|---|---|---|
+| `tinygpt-sft` v1 | GPU test (1 min), sweep p9 (4 runs, 2 at a time), 4 evaluations; running 19:07 to 19:34 | about 0.45 h |
+| `tinygpt-sft` v2 | GPU test, sweep p9b (2 runs, one per GPU), 2 evaluations; running 20:49 to 21:01 | about 0.20 h |
+| **Total** | approved: about 0.4 h and 0.25 h expected | **about 0.65 h** |
+
+The times come from one-minute status checks, so they are good to a minute or two. Kernel version 1's training itself took 7 to 8 minutes
+per run; the first sweep's evaluations took 3 to 4 minutes more per pair.
+
 ## Ablation tables (Phases 6-7)
 
 Fixed-token comparison at N tokens, plus fixed-time comparison at T minutes; at least 2 seeds where affordable.

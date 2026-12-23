@@ -157,6 +157,9 @@ class DataConfig:
     dataset: str = "tinystories"  # name of a folder under data_dir
     data_dir: str = "data"
     tokenizer_path: str = "artifacts/tokenizer/tok16k.json"
+    # "tokens": random windows of one long token stream (pre-training). "sft": packed conversations
+    # with a loss mask and segment ids (Phase 9, posttrain/sft_data.py).
+    kind: Literal["tokens", "sft"] = "tokens"
 
 
 @dataclass
@@ -224,6 +227,9 @@ class TrainConfig:
     # Also keep a copy of the checkpoint (snap_<step>.pt) at these steps. With a WSD schedule one
     # long constant-LR run then branches into several short decays: see scripts/sweep.py.
     snapshot_steps: list[int] = field(default_factory=list)
+    # Fine-tuning: start from the weights of this checkpoint (fresh optimizer, step 0). Ignored once
+    # the run has a checkpoint of its own to resume from, so a restarted job keeps its progress.
+    init_from: str = ""
 
     def __post_init__(self) -> None:
         _check(self.micro_batch_size > 0, "train.micro_batch_size must be > 0")

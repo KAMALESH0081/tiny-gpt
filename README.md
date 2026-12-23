@@ -21,7 +21,7 @@ Finding out honestly is the point.
 | A. Foundations | 0 Scaffold · 1 BPE tokenizer · 2 Data · 3 Baseline GPT · 4 Trainer | ✅ Phases 0–4 |
 | B. Fast | 5 Performance pass (compile, DDP, fused ops) | ✅ 47k → ~160k tokens/s (3.4×) on 2×T4 |
 | C. Clever | 6 Muon / WSD / recipe ablations · 7 MoE (MLA, MTP: study note only) · 8 Main run | ✅ 6: Muon beats AdamW by 0.016 bpb (−2.9%) on the 19M model · 7: MoE is 0.014 bpb better per token but 1.2–1.55× slower, not adopted · 8: 1.0B tokens, **0.533 bpb on stories, 1.162 on web text** |
-| D. Post-training | 9 SFT + tool calls · 10 DPO + GRPO | ⬜ |
+| D. Post-training | 9 SFT + tool calls · 10 DPO + GRPO | 9 ✅: 0% → 100% valid tool calls on seen wordings, 75% on unseen · 10 ⬜ |
 | E. Ship | 11 Inference + agent + demo · 12 Write-up | ⬜ |
 
 Full plan with checklists: [docs/ROADMAP.md](docs/ROADMAP.md)
