@@ -70,10 +70,10 @@ validation-metric bug found and fixed after the run): [EXPERIMENTS](docs/EXPERIM
 
 ## Chat with the SFT model (Phase 9)
 The SFT model (valid tool calls 0% -> 100% on wordings it saw, 75% on new ones; [EXPERIMENTS](docs/EXPERIMENTS.md), Phase 9) runs
-behind a small local server, and the sibling folder `tiny_gpt_react` (a Next.js chat UI) talks to it:
+behind a small local server, and `frontend/` (a Next.js chat UI) talks to it. Two terminals:
 ```bash
 python scripts/serve.py          # the SFT checkpoint on http://127.0.0.1:8000, CPU is enough (a reply takes about a second)
-# in ../tiny_gpt_react: cp .env.example .env.local && npm install && npm run dev   -> http://localhost:3000
+cd frontend && npm install && npm run dev      # then open http://localhost:3000 (npm install only the first time)
 ```
 The model calls the calculator, unit converter, date and search tools (the server runs them and feeds the results back, at most
 4 rounds per message) and writes plain answers and stories. The server listens on localhost only and has no login.
@@ -93,6 +93,7 @@ src/tinygpt/    library: tokenizer, data, model, optim, training, posttrain, inf
 scripts/        thin CLI entry points
 tests/          CPU unit tests
 notebooks/      Kaggle / Colab launchers
+frontend/       Next.js chat UI for the SFT model (talks to scripts/serve.py)
 docs/           roadmap, architecture, decisions, experiments, setup, learning notes
 ```
 Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)

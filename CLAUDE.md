@@ -32,7 +32,7 @@ Plan and progress: `docs/ROADMAP.md` (source of truth). Design rationale: `docs/
 - Tests: CPU, tiny configs, seconds each. Mark GPU tests `@pytest.mark.gpu`, slow ones `@pytest.mark.slow`.
 
 ## Layout
-`src/tinygpt/` library · `configs/` YAML · `scripts/` thin CLIs · `tests/` pytest · `notebooks/` Kaggle launchers only · `docs/` notes.
+`src/tinygpt/` library · `configs/` YAML · `scripts/` thin CLIs · `tests/` pytest · `notebooks/` Kaggle launchers only · `frontend/` Next.js chat UI (own package.json; `npm run dev`) · `docs/` notes.
 Generated data/checkpoints go in git-ignored `data/ runs/ checkpoints/ artifacts/`.
 
 ## Commands

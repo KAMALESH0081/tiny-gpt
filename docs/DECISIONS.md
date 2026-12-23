@@ -573,7 +573,7 @@ defined a protocol: the whole conversation as JSON in, a stream of JSON lines ou
   left out, since the template has no place for it.
 - `scripts/serve.py`: standard-library HTTP server, `POST /chat` (NDJSON) and `GET /health`, **localhost only, no authentication**, one
   request at a time; a closed connection ends the generation. No web framework was added.
-- The UI changes (in `tiny_gpt_react`, not in this repository): `.env.local` with `TINYGPT_API_URL`; `/api/chat` answers "cannot reach the
+- The UI changes (made in `tiny_gpt_react`, then moved into this repository as `frontend/`, see the note at the end of this entry): `.env.local` with `TINYGPT_API_URL`; `/api/chat` answers "cannot reach the
   server" inside the chat instead of a bare 500; `/api/status` and a header badge say whether the real model, the mock, or nothing answers;
   the mock now uses the real tool names and arguments.
 **Verified.** `tests/test_agent_loop.py` (8 tests, scripted model plus a real tiny model); then the real checkpoint end to end through
@@ -584,3 +584,10 @@ earlier result; a conversation that ends with an assistant turn is refused with 
 message was not exercised.
 **Risks.** The server trusts localhost: anyone who can reach port 8000 can run the four tools (they are safe: no files, no network, an
 `ast`-walking calculator) and use the CPU. The 19M model is brittle outside its training wordings (D-023): this UI will show that.
+
+**Moved into the repository (2026-12-23).** At Kamal's request the UI became `frontend/` (57 files, 0.5 MB; no `node_modules`, no
+`.next`, no env file), so one repository holds the model, the server and the UI: `python scripts/serve.py`, then `cd frontend && npm
+install && npm run dev`. The only code change: the model server's address now defaults to `http://127.0.0.1:8000/chat` (new
+`app/api/upstream.ts`), so a fresh clone needs no `.env.local`; `TINYGPT_API_URL=` (empty) selects the mock. The folder keeps its own
+`.gitignore`, `package.json` and lockfile; the repository's Python tooling (ruff, pytest) does not touch it. The old `tiny_gpt_react`
+folder is a leftover copy and can be deleted by Kamal.
