@@ -96,6 +96,13 @@ Share of tool turns whose call gives the right result, one seed, per turn on fix
 - English only. The data and training have no safety filtering or alignment beyond the above: do not use it for
   anything that matters.
 
+## Future work
+Planned, not built yet:
+
+- **Fast inference in C++ and Rust:** run the model without Python, reusing the exported weights and tokenizer, with a KV cache and
+  fused int8 kernels (int8 saves memory today but gives no speed in PyTorch), measured against the PyTorch numbers.
+- **An API with LangChain support:** serve the model over HTTP so that it plugs into LangChain apps and agents, tool calls included.
+
 ## License
 
 Weights and code: MIT. Training data keep their own licenses: TinyStories and TinyStoriesInstruct
