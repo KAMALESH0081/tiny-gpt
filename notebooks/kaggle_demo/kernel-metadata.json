@@ -1,0 +1,18 @@
+{
+ "id": "kamal2026/tiny-gpt-chat-demo",
+ "title": "tiny-gpt chat demo",
+ "code_file": "demo.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": false,
+ "enable_gpu": false,
+ "enable_internet": true,
+ "dataset_sources": [
+  "kamal2026/tinygpt-sft-conversations"
+ ],
+ "model_sources": [
+  "kamal2026/tinygpt/pyTorch/grpo-18m/1"
+ ],
+ "competition_sources": [],
+ "kernel_sources": []
+}
