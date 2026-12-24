@@ -30,7 +30,7 @@ Full plan with checklists: [docs/ROADMAP.md](docs/ROADMAP.md)
 ![A real chat with the final model, replayed as a terminal recording](docs/img/demo.gif)
 
 **Get the model:** [Hugging Face](https://huggingface.co/Kamalesh0081/tiny-gpt) · [Kaggle](https://www.kaggle.com/models/kamal2026/tinygpt)
-(weights, tokenizer and model card; MIT).
+(weights, tokenizer and model card; MIT). **SFT data:** [conversations on Kaggle](https://www.kaggle.com/datasets/kamal2026/tinygpt-sft-conversations).
 
 ### The optimizer matters most
 ![Muon against AdamW at three model widths](docs/img/results-muon.png)

@@ -683,3 +683,11 @@ frozen set only; the laptop timings are noisy.
 shape, and the tokenizer (`scripts/export_release.py`): the training checkpoint also holds optimizer moments (227 MB against 76 MB) and
 Kaggle paths, neither of use to a reader. Keep our own format (`torch.save` of a state dict) instead of imitating `transformers`, whose
 classes we never used. One model card (`docs/MODEL_CARD.md`) serves both sites and states the weaknesses with their numbers.
+
+## D-029: Publishing the SFT conversations (2026-12-24)
+**Context.** Kamal asked to make the SFT data public. The private Kaggle dataset `tinygpt-sft16k` also holds raw downloads, DPO
+preference pairs and packed token ids.
+**Decision.** A new public dataset, `kamal2026/tinygpt-sft-conversations`, with the conversations as JSONL (`scripts/export_sft.py`),
+one file per source so that each keeps its licence (generated: MIT; TinyStoriesInstruct: CDLA-Sharing-1.0; SmolTalk: Apache-2.0, text
+from Llama-3.1-70B-Instruct). The private dataset stays private: the Kaggle kernels read it. This supersedes D-019's "nothing here is
+uploaded outside the private account".

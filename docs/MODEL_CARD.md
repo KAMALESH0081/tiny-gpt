@@ -73,7 +73,7 @@ A CPU is enough. Add `--int8` for int8 weights.
 1. **Pretraining:** 1.0B tokens, 32.7% TinyStories and 67.3% FineWeb-Edu, Muon + AdamW with a warmup-stable-decay
    schedule, 2.3 hours on two T4s. Validation bits per byte: 0.533 on stories, 1.162 on web text.
 2. **SFT:** 37,112 conversations (synthetic tool dialogues, story requests from TinyStoriesInstruct, everyday chat
-   from SmolTalk), loss on the assistant's turns only.
+   from SmolTalk), loss on the assistant's turns only. [The conversations are public](https://www.kaggle.com/datasets/kamal2026/tinygpt-sft-conversations).
 3. **GRPO:** 200 steps of group-relative policy optimization on tool-call rewards. This is the published model.
 
 ## Evaluation
