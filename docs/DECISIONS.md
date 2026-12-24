@@ -591,3 +591,88 @@ install && npm run dev`. The only code change: the model server's address now de
 `app/api/upstream.ts`), so a fresh clone needs no `.env.local`; `TINYGPT_API_URL=` (empty) selects the mock. The folder keeps its own
 `.gitignore`, `package.json` and lockfile; the repository's Python tooling (ruff, pytest) does not touch it. The old `tiny_gpt_react`
 folder is a leftover copy and can be deleted by Kamal.
+
+### D-025: Phase 10: DPO and GRPO on verifiable rewards, aimed at mixed conversations (Accepted, 2026-12-23)
+**Context.** Kamal said "start Phase 10" after the Phase 9 SFT model (D-023) and the web UI (D-024). Two facts shape it. (1) Kamal saw in
+the UI that story -> calculation -> story chats fumble, while single-domain chats work; SFT never showed a conversation that changes
+subject (D-019). (2) DPO and GRPO only improve what the model *sometimes* gets right: a group of answers that all score the same has no
+signal. So before building anything big I measured where the SFT model's own samples differ in reward.
+
+**The probe (measured; 60 prompts per pool, 8 samples each at temperature 1, laptop CPU).**
+| Prompt pool | Sampled mean reward | Greedy reward | Groups whose 8 answers differ | Groups with all 8 perfect |
+|---|---|---|---|---|
+| ordinary tool turns (training distribution) | 0.999 | 1.000 | 2% | 98% |
+| tool turns after a story in the context | 0.894 | 0.917 | 17% | 78% |
+| of which call turns | 0.827 | 0.857 | 10% | 76% |
+
+On ordinary turns the SFT model is saturated: there is nothing for DPO or GRPO to learn. After a story it fails the tool call about 14% of
+the time, which matches what Kamal saw. Roughly 14% of those call groups fail in all 8 samples; no good answer exists for RL to reinforce
+there (that part needs SFT data, as said in D-023's open items). Sixty prompts is a small sample: read these as "there is signal after a
+story and none elsewhere", not as precise rates.
+
+**Decision.**
+- **Prompts** (`posttrain/rl_prompts.py`): turns of the synthetic tool dialogues with new generator seeds (4 and 5; SFT used 1, the frozen
+  evaluations 2 and 3), 80% of them from *mixed* conversations (one or two training-set stories inserted before tool exchanges) and 20%
+  ordinary turns as an anchor. Held-out phrasings and the validation stories are never used for training; the mixed evaluations
+  (`eval_mixed.jsonl`, `eval_mixed_heldout.jsonl`, 300 dialogues each) are the frozen Phase 9 evaluation dialogues plus *validation* stories.
+- **Reward** (`posttrain/rewards.py`): the same checks as the held-out evaluation (D-022): a call turn earns 0.2 for a valid call, 0.2 for
+  the right tool and 0.6 if the call returns what the gold call returns; an answer turn earns 1 if it reports the tool result
+  faithfully; a plain reply earns 1 for answering in text. A turn that never writes `<|end|>` earns 0. No learned judge.
+- **Turn-level rollouts:** the model writes one turn after a gold history, as in the evaluation. The multi-turn behaviour of the agent
+  loop (acting on its own earlier output) is not trained or measured here.
+- **DPO** (`posttrain/rl.py`): the textbook loss with a frozen reference (the SFT model), beta 0.1. Pairs: best against worst of 8 samples
+  at temperature 1, kept if the rewards differ by at least 0.3. SimPO (no reference) is left out: DPO is the reference algorithm and
+  the comparison with GRPO is the learning goal.
+- **GRPO** (`posttrain/rl.py`): group size 8, advantage = (reward - mean) / std within the group, token-level loss mean over the batch, KL
+  penalty to the start model (k3 estimator, 0.02). One gradient step per batch of samples, so PPO's ratio is exactly 1 and clipping is
+  omitted (a test shows the loss has the right sign and learns a toy reward). Groups with no spread are skipped.
+- **fp32** for both (the model is 19M parameters; no loss scaling needed), own AdamW, learning rate 1e-5, clip 1.0. All of it is guessed
+  from the literature, not tuned: a first run shows whether it moves anything.
+- **Cost control:** every long step has a `--max-minutes` cap and graceful stop; GRPO resumes from `last.pt`.
+**Verified so far (local, tiny scale).** 9 tests (`tests/test_rl.py`): the loss formulas by hand, log-probabilities against a manual
+computation, a toy GRPO and a toy DPO that learn, every gold turn earns reward 1 and the partial credits add up. On the real model on the
+laptop CPU: 40 prompts gave 9 preference pairs in 1.3 minutes; a few DPO steps raised the training margin from 0 to about +3.9; three GRPO
+steps of 8 prompts x 8 samples took about 35 seconds each, with 25% to 38% of groups carrying signal; resume works.
+**Engineering notes.** `GPT.forward` got an optional `logits_from` (RL scores a short answer after a long prompt and needs no logits for
+the prompt). `scripts/serve.py` now frees the checkpoint dictionary after loading (the server held 1.5 GB). The laptop ran out of memory
+twice during this work (C: has about 170 MB free, so Windows cannot grow its page file); real RL runs belong on Kaggle.
+**Not done / open.** One seed per method; no learning-rate search (the first Kaggle run uses 1e-5 for both); no check yet that RL does not
+hurt held-out tool accuracy or story and chat loss; results, and whether either method helps, are for the Kaggle run.
+
+### D-026: Phase 10 outcome: GRPO is the model; DPO needs an anchor (Accepted, 2026-12-24)
+**Context.** D-025 designed turn-level DPO and GRPO with verifiable rewards. The first Kaggle run (lr 1e-5, DPO beta 0.1) had a GRPO that
+crashed on a CPU/GPU device mismatch (advantages built on the CPU) and a DPO that destroyed the model (bits per byte 0.013 -> 0.398 on
+tool dialogues, valid calls 100% -> 17.6%; greedy output starts nearly every reply with `<|tool_call|>` and then degenerates).
+**Decision.** (1) Fix the device bug. (2) Reuse the 2,321 preference pairs of run 1 (same start model, so still on-policy enough) instead
+of rebuilding. (3) DPO: beta 0.3, 1 epoch, learning rate 3e-6 and 1e-6, plus a per-token NLL anchor on the chosen answer with weight 1.0
+(RPO, Pang et al. 2024, arXiv:2404.19733): the DPO loss sees only the difference of the two likelihoods and can lower both, the anchor
+forbids lowering the good one. (4) GRPO: lr 5e-6 (not 1e-5). (5) Report all three models on all four sets and pick by the mixed sets.
+**Outcome.** All three work. After a story, correct calls 86.6% -> 94.2% (DPO 3e-6), 94.0% (DPO 1e-6), **95.3% (GRPO)** on seen wordings and
+50.6% -> 63.3%, 65.3%, 64.9% on new wordings; bits per byte within 1%; ordinary tool turns unchanged at 99%. The cost is more tool calls
+where plain text is right (mixed_heldout correct replies 96.7% -> 73.8% GRPO, 61.5% and 59.0% DPO). GRPO is the chosen model
+(`D:\tinygpt_data\runs\grpo\last.pt`): best or tied on the mixed sets, the smallest loss of plain replies, and no drift to manage; its reward
+rose 0.941 -> 0.983 over 200 steps at 5 s per step. Cost about 1.7 Kaggle session hours in total.
+**Caveats.** One seed per method; no ablation of the three DPO changes (rate, beta, anchor), so we only know the set works, not which part
+mattered; the collapse's cause is a hypothesis; "call more often" is a reward-design weakness (no reward for correct plain replies outside
+the prompts built for them); per-turn evaluation on gold histories, so the agent's behaviour on its own history is measured in Phase 11.
+
+### D-027: Phase 11: own int8, a CUDA-graph decoder, whole-conversation evaluation (Accepted, 2026-12-24)
+**Context.** The KV cache and a minimal agent loop already existed (Phases 3 and 9). What a finished inference phase still needed: weight
+quantization, a measured speed table, a test of the agent on its own history, and a terminal chat.
+**Decision.** (1) *int8, weight-only, symmetric absmax per output row* (`inference/quant.py`; Gholami et al. 2021, Dettmers et al. 2022): linear
+layers, the token embedding and the tied output head (`QuantTiedHead` holds the embedding module itself: `Module.to(device)` copies each shared
+buffer separately, which cost 6 MB of duplicated embedding on the GPU until the v2 run). Dequantize on the fly, scale after the matmul. No
+activation quantization, no calibration data: the quality check is the model's own evaluations. (2) *Fixed-shape decode step for a CUDA graph*
+(`StaticKVCache`, `GraphDecoder`): the position lives in a tensor, the new key/value is written with `index_copy_`, attention reads the whole
+cache under a mask. The benchmark had shown a 9 ms step at any batch size, i.e. launch-bound, and a KV cache that saved nothing on the T4.
+(3) *Whole-conversation evaluation* (`eval/agent_eval.py`): the real `Agent` runs the dialogue's user turns, keeps its own answers; a turn
+passes if its tool results equal the gold results and the answer reports the last (reply turns: text and no call). Greedy decoding so that
+precisions compare. (4) `scripts/chat.py` (streaming terminal chat over the same loop), `scripts/serve.py` defaults to the GRPO model and
+takes `--int8`. (5) `GPT.new_cache` and `Agent` read the device and dtype from the final norm, not from the embedding (int8 has no float one).
+**Outcome.** int8: per-turn tool numbers equal to the digit, bits per byte within 0.0004, 18.4 MB against 72.3, no speed gain in PyTorch
+(79 to 92 tok/s against 109, batch 1). CUDA graph: tokens identical to eager in every configuration, 3.0x (fp32) to 4.4x (fp16) at batch
+1, 3.2x at batch 8, but 0.6x for fp32 at batch 32 (full-cache attention each step); best throughput 4,141 tok/s (fp16, batch 32). Whole
+conversations after a story: 74.0% -> 92.7% fully correct with GRPO (new wordings 41.3% -> 51.3%), int8 the same within noise.
+**Caveats.** One model, one GPU type, one seed; the graph decoder is not in the server or the `Agent` (they run on the CPU in the demo);
+batched generation needs equal-length prompts; no fused int8 kernel (it is where int8 would also gain speed); the first 150 dialogues of each
+frozen set only; the laptop timings are noisy.

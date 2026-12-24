@@ -1,8 +1,8 @@
-"""Serve the SFT model to the web UI (Phase 9; the UI is the sibling folder ``tiny_gpt_react``).
+"""Serve the model to the web UI (Phase 9; the UI is the ``frontend/`` folder).
 
 Usage:
-    python scripts/serve.py            # the SFT checkpoint in D:/tinygpt_data/runs/sft, port 8000
-    python scripts/serve.py --checkpoint X.pt --port 8000 --temperature 0.7
+    python scripts/serve.py            # the GRPO checkpoint in D:/tinygpt_data/runs/grpo, port 8000
+    python scripts/serve.py --checkpoint X.pt --port 8000 --temperature 0.7 [--int8]
 
 Then, in tiny_gpt_react: set TINYGPT_API_URL=http://127.0.0.1:8000/chat in .env.local and run
 ``npm run dev``. The Next.js route forwards each request here, so the browser never talks to this
@@ -30,6 +30,7 @@ import torch
 from tinygpt.agent.loop import Agent
 from tinygpt.agent.wire import messages_from_turns
 from tinygpt.config import ModelConfig
+from tinygpt.inference import quantize_model
 from tinygpt.model import GPT
 from tinygpt.posttrain.chat import ChatFormat
 from tinygpt.tokenizer import BPETokenizer
@@ -90,7 +91,7 @@ def make_handler(agent: Agent, info: dict):
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    p.add_argument("--checkpoint", default="D:/tinygpt_data/runs/sft/last.pt")
+    p.add_argument("--checkpoint", default="D:/tinygpt_data/runs/grpo/last.pt")
     p.add_argument("--tokenizer", default="D:/tinygpt_data/sft16k/tokenizer.json")
     p.add_argument("--device", default="cpu")
     p.add_argument("--host", default="127.0.0.1")
@@ -98,11 +99,15 @@ def main() -> None:
     p.add_argument("--temperature", type=float, default=0.7, help="answers only; calls are greedy")
     p.add_argument("--top-k", type=int, default=40)
     p.add_argument("--max-new-tokens", type=int, default=300)
+    p.add_argument("--int8", action="store_true", help="int8 weights: a quarter of the memory")
     args = p.parse_args()
 
     ck = load_checkpoint(Path(args.checkpoint))
     model = GPT(ModelConfig(**ck["config"]["model"]))
     model.load_state_dict(ck["model"])
+    params_m = round(model.num_parameters() / 1e6, 1)
+    if args.int8:
+        quantize_model(model)  # Phase 11
     model.to(torch.device(args.device)).eval()
     agent = Agent(
         model,
@@ -114,9 +119,11 @@ def main() -> None:
     info = {
         "checkpoint": Path(args.checkpoint).name,
         "step": ck["step"],
-        "params_m": round(model.num_parameters() / 1e6, 1),
+        "params_m": params_m,
+        "int8": args.int8,
         "device": args.device,
     }
+    del ck  # the optimizer state and the rest of the checkpoint are not needed to serve
     server = ThreadingHTTPServer((args.host, args.port), make_handler(agent, info))
     where = f"http://{args.host}:{args.port}"
     print(f"serving {info} on {where}  (POST /chat, GET /health)", flush=True)

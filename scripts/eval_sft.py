@@ -26,6 +26,7 @@ import torch
 
 from tinygpt.config import ModelConfig
 from tinygpt.eval.tool_eval import evaluate_tools, format_report, load_dialogues
+from tinygpt.inference import quantize_model
 from tinygpt.model import GPT
 from tinygpt.posttrain.chat import ChatFormat
 from tinygpt.posttrain.sft_data import SFTData
@@ -40,6 +41,9 @@ def main() -> None:
     p.add_argument("--data", default="D:/tinygpt_data/sft16k")
     p.add_argument("--tokenizer", default="D:/tinygpt_data/tokenizer/tok16k_mix.json")
     p.add_argument("--limit", type=int, default=0, help="dialogues per set (0 = all)")
+    p.add_argument("--sets", default="tools,heldout,mixed,mixed_heldout", help="which tool sets")
+    p.add_argument("--no-bpb", action="store_true", help="skip the bits-per-byte numbers")
+    p.add_argument("--int8", action="store_true", help="quantize the weights to int8 first")
     p.add_argument("--device", default="cpu")
     p.add_argument("--out", help="also write the numbers to this JSON file")
     args = p.parse_args()
@@ -49,6 +53,8 @@ def main() -> None:
     cfg = ModelConfig(**ck["config"]["model"])
     model = GPT(cfg)
     model.load_state_dict(ck["model"])
+    if args.int8:
+        quantize_model(model)  # Phase 11: own per-channel int8 weights
     model.to(device).eval()
     print(f"{args.checkpoint}: step {ck['step']}, {model.num_parameters() / 1e6:.2f}M parameters")
     data = Path(args.data)
@@ -60,14 +66,21 @@ def main() -> None:
         train=SimpleNamespace(micro_batch_size=8, eval_steps=0),
         model=SimpleNamespace(seq_len=cfg.seq_len),
     )
-    for name in meta["val_sets"]:
+    for name in [] if args.no_bpb else meta["val_sets"]:
         nats = evaluate(model, SFTData(data, f"val_{name}"), shape, device, None)
         result["bpb"][name] = nats / math.log(2) / meta[f"val_{name}"]["bytes_per_token"]
     print("bits per byte of the assistant's text: "
           + "  ".join(f"{n} {v:.3f}" for n, v in result["bpb"].items()))  # fmt: skip
 
     fmt = ChatFormat(BPETokenizer.load(args.tokenizer))
-    for key, title in (("tools", "in-distribution"), ("heldout", "held-out")):
+    sets = [("tools", "in-distribution"), ("heldout", "held-out")]
+    sets += [  # the mixed-conversation sets of Phase 10, if scripts/make_mixed_eval.py made them
+        (k, t)
+        for k, t in (("mixed", "mixed (story, then tools)"), ("mixed_heldout", "mixed, held-out"))
+        if (data / f"eval_{k}.jsonl").exists()
+    ]
+    sets = [(k, t) for k, t in sets if k in args.sets.split(",")]
+    for key, title in sets:
         dialogues = load_dialogues(data / f"eval_{key}.jsonl")
         dialogues = dialogues[: args.limit] if args.limit else dialogues
         t0 = time.perf_counter()

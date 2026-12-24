@@ -63,7 +63,7 @@ class Agent:
         of a story repeats itself."""
         prompt = self.fmt.prompt(messages)
         room = min(self.max_new_tokens, self.model.cfg.seq_len - len(prompt))
-        device = self.model.tok_emb.weight.device
+        device = self.model.final_norm.weight.device
         step = torch.tensor([prompt], device=device)
         cache = self.model.new_cache(1)
         first = None
@@ -91,9 +91,10 @@ class Agent:
         return messages
 
     # ------------------------------------------------------------------ the loop
-    def run(self, history: Sequence[Message]) -> Iterator[dict]:
-        """``history``: the conversation without the system prompt, ending with a user message."""
-        env = ToolEnv(kb=self.kb)  # today's date is read now, per request
+    def run(self, history: Sequence[Message], env: ToolEnv | None = None) -> Iterator[dict]:
+        """``history``: the conversation without the system prompt, ending with a user message.
+        ``env``: the date and facts the tools see (the evaluation passes a frozen one)."""
+        env = env or ToolEnv(kb=self.kb)  # today's date is read now, per request
         messages = [Message.system(), *history]
         for rounds in range(self.max_rounds + 1):
             messages = self._fit(messages)

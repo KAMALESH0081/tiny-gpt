@@ -38,7 +38,8 @@ only in `~/.kaggle/access_token`, never in the repo). Everything a kernel needs 
 | `kamal2026/tinygpt-code` | `src/ configs/ scripts/ tests/ pyproject.toml` + the 16k tokenizer | `kaggle datasets version -p <staging folder> -m "<message>" -r tar` after every code change |
 | `kamal2026/tinygpt-tinystories` | 16k-vocab uint16 shards + `meta.json` (380M training tokens) | rarely |
 | `kamal2026/tinygpt-tinystories-8k`, `-32k` | the same corpus tokenized with 8k / 32k vocabularies (Phase 6 tokenizer ablation) | rarely |
-| `kamal2026/tinygpt-sft16k` | the Phase 9 SFT data: 8,717 packed rows (37,112 conversations), the validation sets, the two frozen tool-evaluation sets and `tokenizer.json` (37 MB; built by `scripts/prepare_sft.py`) | once |
+| `kamal2026/tinygpt-sft16k` | the Phase 9 SFT data: 8,717 packed rows (37,112 conversations), the validation sets, the two frozen tool-evaluation sets and `tokenizer.json` (37 MB; built by `scripts/prepare_sft.py`); since Phase 10 also `raw_sft/` (story text), `eval_mixed*.jsonl` (`scripts/make_mixed_eval.py`) and `prefs/prefs_sft.jsonl` (60 MB in all) | once |
+| `kamal2026/tinygpt-grpo` | `grpo.pt`: the Phase 10 GRPO model, weights only (72 MB; made from `runs/grpo/last.pt`), for the Phase 11 kernel | once |
 | `kamal2026/tinygpt-mix16k` | the Phase 8 data: TinyStories + FineWeb-Edu shards (1.18B training tokens, 24 files, a validation set per source), `meta.json` and the `tokenizer.json` that made them (2.3 GB) | once |
 
 Kernels (one folder each under `notebooks/`, with a `kernel-metadata.json`; GPU on, internet off):
@@ -47,6 +48,8 @@ Kernels (one folder each under `notebooks/`, with a `kernel-metadata.json`; GPU 
 |---|---|---|
 | `notebooks/kaggle/` | `tinygpt-train` | the Phase 8 main run (`configs/main.yaml`), 1 or 2 GPUs (`torch.distributed.run`); edit `MAX_MINUTES` per session, and it resumes from the previous session's output |
 | `notebooks/kaggle_sft/` | `tinygpt-sft` | Phase 9: one packed-row GPU test, a sweep of SFT runs (`SPEC` in the launcher; one run per GPU), then `scripts/eval_sft.py` on each; starts from the Phase 8 base model, read from `tinygpt-train`'s output |
+| `notebooks/kaggle_rl/` | `tinygpt-rl` | Phase 10: DPO (two learning rates) on one GPU and GRPO on the other, from the SFT model (`kernel_sources`), then `scripts/eval_sft.py` on each; about 0.4 h |
+| `notebooks/kaggle_infer/` | `tinygpt-infer` | Phase 11: decoding speed in every precision (fp32, fp16, int8; eager and CUDA graph), int8 quality, whole-conversation evaluation; about 0.8 h in all |
 | `notebooks/kaggle_bench/` | `tinygpt-bench` | short benchmarks and the GPU tests (`tests/test_gpu.py`) with synthetic tokens |
 | `notebooks/kaggle_sweep/` | `tinygpt-sweep` | a list of sweep specs (`configs/sweeps/*.yaml`), one training run per GPU, two at a time |
 

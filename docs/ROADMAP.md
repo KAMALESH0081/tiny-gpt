@@ -149,20 +149,37 @@ Run on 2026-12-23 (D-019 to D-023): the Phase 8 base model fine-tuned on `sft16k
   Caveats: turn-level evaluation on gold histories (the agent loop is Phase 11), one seed per run, held-out bits per byte is lowest after
   epoch 1, and the 25-point held-out drop means the data's phrasings are the limit. 0.65 Kaggle session hours (about 0.45 + 0.20).
 
-### Phase 10: Preference & RL ⬜
-- [ ] **DPO** (or SimPO, which needs no reference model and is cheaper) on preference pairs built from SFT samples
-- [ ] **GRPO** (DeepSeekMath/R1) with verifiable rewards: valid JSON, correct tool, correct args, final answer
-- [ ] Eval: tool accuracy before/after each stage
+### Phase 10: Preference & RL ✅
+Run on 2026-12-23/24 (D-025, D-026): two Kaggle runs, the first failed.
+- [x] **DPO** on preference pairs built from SFT samples (code: `posttrain/rl.py`, `scripts/build_prefs.py`, `scripts/train_dpo.py`; SimPO not done)
+- [x] **GRPO** with verifiable rewards: valid JSON, correct tool, correct args, final answer (`posttrain/rewards.py`, `scripts/train_grpo.py`)
+- [x] Eval: tool accuracy before/after each stage, on the Phase 9 sets and on new mixed-conversation sets (`scripts/make_mixed_eval.py`)
+- **Deliverable:** the GRPO model `D:\tinygpt_data\runs\grpo\last.pt` (not in git); results in docs/EXPERIMENTS.md, Phase 10. Study note:
+  docs/learning/10-dpo-and-grpo.md.
+- **Result:** the failure the Phase 9 chat showed (a story first, then a tool question) is mostly fixed: correct calls after a story go
+  from **86.6% to 95.3%** (seen wordings) and **50.6% to 64.9%** (new wordings) with GRPO; anchored DPO gets 94.2% and 65.3%. Ordinary tool
+  turns were already at 99% and stay there; bits per byte moves by at most 1%. Costs: on new wordings the model calls a tool more often
+  when it should simply reply (96.7% -> 73.8% correct replies on mixed_heldout for GRPO, 59-62% for DPO). The first run (lr 1e-5, no
+  anchor) destroyed the model (valid calls 100% -> 17.6%) and its GRPO crashed on a device bug; both are in the table. About 1.7 Kaggle
+  session hours. One seed per method; the wording gap (25-30 points) is not closed by RL.
 
 ## Part E: Ship it
 
-### Phase 11: Inference & agent ⬜
-- [ ] Batched KV-cache generation, streaming CLI chat
-- [ ] Agent loop: generate → parse `<|tool_call|>{json}` → run tool → `<|tool_result|>` → continue (≤ 4 rounds)
-      (a minimal version already exists, `agent/loop.py`, built at Kamal's request for the web UI; D-024. Phase 11 adds the CLI,
-      batching, stopping rules and the evaluation of whole conversations.)
-- [ ] Own int8 weight-only quantization (per-channel scales); quality vs speed table
-- [ ] Small web demo (Gradio or a static page plus a tiny server; hosting decided later)
+### Phase 11: Inference & agent ✅
+Run on 2026-12-24 (D-027); about 0.8 Kaggle session hours.
+- [x] KV-cache generation (Phase 3), now also a fixed-shape decode step recorded as a **CUDA graph** (`inference/static_decode.py`); batched
+      decoding for equal-length prompts (variable-length prompts with left padding: not done); streaming CLI chat (`scripts/chat.py`)
+- [x] Agent loop (`agent/loop.py`: generate, parse `<|tool_call|>{json}`, run the tool, `<|tool_result|>`, continue, at most 4 rounds) and the
+      **evaluation of whole conversations** on the model's own history (`eval/agent_eval.py`, `scripts/eval_agent.py`)
+- [x] Own int8 weight-only quantization, per-channel scales (`inference/quant.py`); quality-vs-speed table in EXPERIMENTS
+- [x] Web demo: `scripts/serve.py` (GRPO model by default, `--int8`) plus `frontend/`; hosting decided later
+- **Deliverable:** `scripts/chat.py`, `scripts/bench_infer.py`, `scripts/eval_agent.py`, results in docs/EXPERIMENTS.md, Phase 11. Study note:
+  docs/learning/11-inference.md.
+- **Result:** int8 weights cost nothing measurable (per-turn tool accuracy equal to the digit, bits per byte within 0.0004) and take 18 MB
+  instead of 72 MB, but are not faster in plain PyTorch. A decode step on the T4 takes about 9 ms at any batch (launch-bound); the CUDA graph
+  brings batch 1 to 2.5 ms (fp16: 407 tok/s, 3.7x the fp32 eager 109) and the best throughput to 4,141 tok/s (batch 32, fp16) with identical
+  tokens. Whole conversations after a story: 74.0% -> 92.7% fully correct with the GRPO model (new wordings 41.3% -> 51.3%). Not done: a fused
+  int8 kernel, the graph decoder inside the server and agent, left-padded batching.
 
 ### Phase 12: Write-up ⬜
 - [ ] README results section: charts, ablation tables, demo GIF

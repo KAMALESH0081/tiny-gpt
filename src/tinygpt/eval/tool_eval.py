@@ -51,20 +51,30 @@ class Case:
     call: ToolCall | None  # the gold call (kind == "call")
     result: str | None  # the tool result the turn has to report (kind == "answer")
     meta: dict  # the dialogue's tool state: today's date and the facts to search
+    index: int = -1  # position of the turn's message in its dialogue
+
+
+def scored_turns(d: Dialogue) -> list[bool]:
+    """One flag per assistant turn: False for the turns a mixed conversation only uses as context
+    (a story written earlier; ``meta["unscored"]`` lists their message indices, Phase 10)."""
+    skip = set(d.meta.get("unscored", ()))
+    return [i not in skip for i, m in enumerate(d.messages) if m.role == "assistant"]
 
 
 def build_cases(fmt: ChatFormat, dialogues: list[Dialogue]) -> tuple[list[Rendered], list[Case]]:
-    """The rendered dialogues and, flattened in order, one Case per assistant turn."""
+    """The rendered dialogues and, flattened in order, one Case per scored assistant turn."""
     rendered = [fmt.render(d.messages) for d in dialogues]
     cases = []
     for d, r in zip(dialogues, rendered, strict=True):
         at = [i for i, m in enumerate(d.messages) if m.role == "assistant"]
-        for i, (prefix, gold) in zip(at, r.turns(), strict=True):
+        for i, (prefix, gold), keep in zip(at, r.turns(), scored_turns(d), strict=True):
+            if not keep:
+                continue
             m, before = d.messages[i], d.messages[i - 1]
             kind = "call" if m.is_call else "answer" if before.role == "tool" else "reply"
             call = parse_call(m.content) if m.is_call else None
             result = before.content if kind == "answer" else None
-            cases.append(Case(prefix, gold, kind, call, result, d.meta))
+            cases.append(Case(prefix, gold, kind, call, result, d.meta, i))
     return rendered, cases
 
 
@@ -143,6 +153,10 @@ def evaluate_tools(
     """Run the whole evaluation; returns the report as plain numbers (JSON-serializable)."""
     rendered, cases = build_cases(fmt, dialogues)
     flags = exact_turns(model, rendered, device)
+    keep = [scored_turns(d) for d in dialogues]
+    flags = [
+        [f for f, k in zip(fl, ks, strict=True) if k] for fl, ks in zip(flags, keep, strict=True)
+    ]
     exact = [f for per_dialogue in flags for f in per_dialogue]
     scores = []
     for n, (case, ok) in enumerate(zip(cases, exact, strict=True)):

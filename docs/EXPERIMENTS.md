@@ -687,6 +687,195 @@ the answer metric.
 The times come from one-minute status checks, so they are good to a minute or two. Kernel version 1's training itself took 7 to 8 minutes
 per run; the first sweep's evaluations took 3 to 4 minutes more per pair.
 
+## Phase 10: DPO and GRPO on tool calls (Kaggle 2 x T4)
+
+Run on 2026-12-23/24 (D-025, D-026). Start model: the Phase 9 SFT model (Muon 0.0015, 2 epochs). Two Kaggle runs; the first one failed
+and is reported below because the failure is a result too. One seed per method, no learning-rate search beyond the two DPO rates.
+
+### Where RL can help: the probe (SFT model, 60 prompts per pool, 8 samples at temperature 1, laptop CPU)
+
+| Prompts | Mean reward (sampled / greedy) | Groups of 8 with any spread | Groups where all 8 are perfect |
+|---|---|---|---|
+| ordinary tool turns | 0.999 / 1.000 | 2% | 98% |
+| tool turns after a story: all | 0.894 / 0.917 | 17% | 78% |
+| tool turns after a story: call turns | 0.827 / 0.857 | 10% | 76% |
+| tool turns after a story: reply turns | 0.734 / 0.750 | | |
+| answer turns | 0.980 / 1.000 | | |
+
+RL learns only from groups whose samples differ. Ordinary tool turns are solved (nothing to learn); the story-then-tools turns are the
+room, and about 14% of the call groups fail in all 8 samples (no good sample to reinforce).
+
+### Run 1 (kernel v1, lr 1e-5 for both, DPO beta 0.1, no anchor): GRPO crashed, DPO collapsed
+
+- GRPO crashed at its first step: the advantages were on the CPU, the model on the GPU (fixed; the laptop smoke test was CPU only).
+- Pairs: 20,000 prompts requested, 55 minutes of sampling gave **2,321 pairs** (1,129 call, 711 reply, 481 answer turns; 2,221 from mixed
+  prompts; chosen reward 0.987, rejected 0.049, 87% of the rejected answers scored 0).
+- DPO (2 epochs, 274 steps): held-out pair accuracy 0.974, margin +11.7 (that is 117 nats of log-ratio at beta 0.1). The model it left is
+  broken: bits per byte on the tool set 0.013 -> 0.398, stories 0.453 -> 1.062; valid calls on the ordinary tool set 100% -> 17.6%
+  (calculator and convert 0%). Greedy samples show it opening almost every reply with `<|tool_call|>` and then degenerating
+  (`{"{"{"{"`). Probable cause (a hypothesis, not isolated by an ablation): the DPO loss only sees the *difference* of the two
+  likelihoods, so it can lower both; the rejected answers (junk that shares JSON tokens with the good ones) pulled the shared tokens down.
+
+### Run 2 (kernel v2): the same 2,321 pairs, anchored DPO at two rates, GRPO at 5e-6
+
+DPO: beta 0.3, 1 epoch (137 steps), plus the chosen-answer NLL anchor (RPO, Pang et al. 2024) with weight 1.0; learning rate 3e-6 (A) and
+1e-6 (B). GRPO: lr 5e-6, 200 steps of 16 prompts x 8 samples, KL weight 0.02, 5.0 s per step on a T4 (about 17 minutes).
+Held-out pair accuracy after DPO: A 0.940 (margin +2.7), B 0.862 (margin +1.8). The numbers are the whole frozen sets, one run each.
+"Call result" = the call is valid and gives the right result; "reply: no call" = the turn should be plain text, and the model did not call.
+
+| Set (turns) | Model | Call result | Call valid | Answer reports result | Reply: no call | Dialogues exact |
+|---|---|---|---|---|---|---|
+| tools, seen wordings (1,689) | SFT | 99.2% | 100.0% | 100.0% | 100.0% | 27.9% |
+| | DPO A | 98.8% | 99.9% | 100.0% | 100.0% | 29.0% |
+| | DPO B | 99.1% | 100.0% | 100.0% | 100.0% | 27.9% |
+| | GRPO | 98.8% | 100.0% | 100.0% | 100.0% | 27.0% |
+| heldout wordings (1,725) | SFT | 67.6% | 74.9% | 99.1% | 77.8% | 14.8% |
+| | DPO A | 68.1% | 76.7% | 99.2% | 34.8% | 11.4% |
+| | DPO B | 70.1% | 78.1% | 99.2% | 42.5% | 13.8% |
+| | GRPO | 68.5% | 76.0% | 99.1% | 60.9% | 14.6% |
+| **mixed**: story, then tools (1,157) | SFT | 86.6% | 87.6% | 99.8% | 100.0% | 20.7% |
+| | DPO A | 94.2% | 97.7% | 100.0% | 99.1% | 25.0% |
+| | DPO B | 94.0% | 97.6% | 100.0% | 98.2% | 25.7% |
+| | GRPO | **95.3%** | **99.1%** | 100.0% | 100.0% | 25.7% |
+| **mixed_heldout** (989) | SFT | 50.6% | 59.0% | 99.3% | 96.7% | 7.0% |
+| | DPO A | 63.3% | 75.7% | 99.3% | 61.5% | 12.7% |
+| | DPO B | 65.3% | 76.9% | 99.5% | 59.0% | 12.7% |
+| | GRPO | 64.9% | 77.1% | 99.5% | 73.8% | 13.7% |
+
+Bits per byte of the assistant text (lower is better; the SFT baseline came from the earlier run of the same model):
+
+| Model | tools | heldout | stories | chat |
+|---|---|---|---|---|
+| SFT | 0.0130 | 0.0499 | 0.4532 | 0.6717 |
+| DPO A | 0.0133 | 0.0505 | 0.4598 | 0.6770 |
+| DPO B | 0.0131 | 0.0482 | 0.4550 | 0.6735 |
+| GRPO | 0.0133 | 0.0494 | 0.4583 | 0.6773 |
+
+GRPO training curve (means over 20 steps): reward 0.941 (steps 1-20) -> 0.975 (91-110) -> 0.983 (181-200); on the mixed prompts alone 0.925
+-> 0.971 -> 0.980; the share of groups with any spread fell 0.19 -> 0.12 -> 0.08 (less left to learn); KL to the start model 0.007 -> 0.033 -> 0.040.
+
+### What the numbers say
+
+- **Both methods fix most of the mixed-conversation failure.** After a story, correct calls go from 86.6% to 94% to 95% (seen wordings)
+  and from 50.6% to 63% to 65% (new wordings); valid calls on the seen mixed set from 87.6% to 99.1% with GRPO. GRPO is best or tied on
+  every mixed number and keeps the plain-reply behaviour best, so GRPO is the Phase 10 model.
+- **The gain is partly "call more often".** On the held-out wordings the share of reply turns where the model correctly writes plain
+  text falls (mixed_heldout 96.7% -> 73.8% for GRPO, 59-62% for DPO; heldout 77.8% -> 60.9% for GRPO, 35-43% for DPO). The reward
+  gives nothing for a correct reply except on prompts built for it, and calling is the safer guess. Plain replies are only 12% of
+  the mixed_heldout turns, so the net is still positive, but this is a real cost and it is larger for DPO than for GRPO.
+- **No harm to the model's text.** Bits per byte moves by at most 0.007 (stories 0.453 -> 0.458 for GRPO; 1%), and ordinary tool-call
+  accuracy stays at 99% (it was already there; nothing to gain).
+- **The wording gap is not closed.** Held-out wordings stay 25 to 30 points below seen wordings: RL on the data's own phrasings does not
+  teach new phrasings. That needs more varied SFT data (the v2 plan).
+- **Anchor and rate matter.** The same pairs and the same code, with 1e-5, beta 0.1 and no anchor, destroyed the model; with 3e-6 or 1e-6,
+  beta 0.3 and the anchor it did not. We did not ablate the three changes one by one.
+- Caveats: one seed, no confidence intervals (a difference of one or two points on 989 to 1,725 turns is within noise; the 8 to 15 point
+  mixed gains are not), the pairs were built from the SFT model only (no second round), and the evaluation is per turn on gold histories.
+
+### Cost
+| Kernel version | What | Session time |
+|---|---|---|
+| `tinygpt-rl` v1 | tests, SFT mixed baseline, 55 min of pair building, DPO, evaluations; GRPO crashed at once; 23:58 to 01:17 | about 1.3 h |
+| `tinygpt-rl` v2 | two anchored DPO runs and GRPO (200 steps) in parallel, three evaluations; 08:48 to 09:13 | about 0.4 h |
+| **Total** | approved: about 1.4 h (cap 2.0 h) and about 1.0 h (cap 1.5 h) | **about 1.7 h** |
+
+## Phase 11: inference, int8 and whole conversations (Kaggle T4, laptop CPU)
+
+Run on 2026-12-24 (D-027). Model: the Phase 10 GRPO model (18.88M parameters, 72.3 MB in fp32). Decoding speed on one T4 (kernel
+`tinygpt-infer`, versions 1 and 2); whole-conversation and int8 quality on both T4s. One run each.
+
+### Speed: a decode step costs about 9 ms at any batch size (batch 1 to 32, prompt 128 tokens, 128 new tokens, best of 3)
+
+"Eager" is the normal PyTorch decode with the KV cache; "graph" replays one recorded CUDA graph per step (`inference/static_decode.py`,
+fixed shapes, the whole cache attended with a mask). The graph writes exactly the same tokens as eager in every row (100.0%).
+
+| Precision | Weights | Batch | Eager tok/s (ms/step) | Graph tok/s (ms/step) | Graph vs eager |
+|---|---|---|---|---|---|
+| fp32 | 72.3 MB | 1 | 109 (9.14) | 327 (3.05) | 3.0x |
+| | | 8 | 877 (9.12) | 1,452 (5.51) | 1.7x |
+| | | 32 | 3,420 (9.36) | 2,040 (15.68) | **0.6x** |
+| fp16 | 36.1 MB | 1 | 92 (10.89) | **407** (2.46) | 4.4x |
+| | | 8 | 690 (11.60) | **2,226** (3.59) | 3.2x |
+| | | 32 | 2,860 (11.19) | **4,141** (7.73) | 1.4x |
+| int8 weights, fp32 activations | 18.4 MB | 1 | 92 (10.93) | 282 (3.54) | 3.1x |
+| | | 8 | 718 (11.14) | 1,289 (6.21) | 1.8x |
+| | | 32 | 2,829 (11.31) | 1,919 (16.67) | 0.7x |
+| int8 weights, fp16 activations | 18.2 MB | 1 | 79 (12.62) | 335 (2.99) | 4.2x |
+| | | 8 | 621 (12.88) | 1,890 (4.23) | 3.0x |
+| | | 32 | 2,418 (13.24) | 3,717 (8.61) | 1.5x |
+
+KV cache at 1,024 positions: 8 MB per row in fp32 (4 MB in fp16): 256 MB at batch 32. Decoding with and without the cache, batch 1,
+64 new tokens: **0.99x on the T4** (the cache saves nothing: the step is launch-bound, a longer sequence costs no more) and **3.6x to 3.8x
+on the laptop CPU** (where arithmetic is the cost).
+
+### Speed on the laptop CPU (i3-N305, 8 cores, batch 1, 32 new tokens)
+
+fp32 32-33 ms per step (30 tok/s); int8 54-60 ms per step (17-19 tok/s): the int8 weights are turned back into floats on every step.
+
+### Quality of int8 (weights, embedding and tied head; per-row absmax scales)
+
+Teacher-forced next-token agreement with fp32 on the fp32 model's own sequences (random prompts): 98.4% (batch 1), 99.5% (batch 8),
+99.6% (batch 32). Whole frozen sets, GPU:
+
+| | tools: call result | heldout | mixed | mixed_heldout | bpb tools / heldout / stories / chat |
+|---|---|---|---|---|---|
+| fp32 | 98.8% | 68.5% | 95.3% | 64.9% | 0.01329 / 0.04945 / 0.4583 / 0.6773 |
+| int8 | 98.8% | 68.5% | 95.3% | 64.9% | 0.01328 / 0.04981 / 0.4584 / 0.6775 |
+
+The correct-call rates are equal to the digit on all four sets; valid calls and reply decisions move by at most 3 points on the 122-turn
+reply sets (a few turns flipping), bits per byte by at most 0.0004.
+
+### Whole conversations (the agent of `agent/loop.py` lives with its own earlier replies; 150 dialogues per set, greedy decoding)
+
+Per-turn tests (Phase 9, 10) feed the gold conversation. Here the agent gets only the user messages, keeps its own answers, runs its own
+tool calls, and a turn passes if its tool results equal the gold results and the final text reports the last one (reply turns: text, no
+call). A conversation passes if every scored turn does. With 150 dialogues one set's standard error is about 4 points for the
+conversation rates, 2 to 3 for the turn rates.
+
+| Set (scored turns) | Model | Conversations all right | Turns right | Tool turns | Reply turns | 1st / 2nd / 3rd turn |
+|---|---|---|---|---|---|---|
+| tools (323) | SFT | 99.3% | 99.7% | 99.6% | 100.0% | 100 / 100 / 100 |
+| | GRPO | 98.0% | 99.1% | 98.9% | 100.0% | 99 / 99 / 100 |
+| | GRPO int8 | 98.0% | 99.1% | 98.9% | 100.0% | 99 / 99 / 100 |
+| heldout (272) | SFT | 57.3% | 69.9% | 67.1% | 82.0% | 70 / 68 / 74 |
+| | GRPO | 56.0% | 68.4% | 67.6% | 72.0% | 67 / 71 / 74 |
+| | GRPO int8 | 54.7% | 67.6% | 68.0% | 66.0% | 65 / 68 / 76 |
+| **mixed** (320) | SFT | 74.0% | 86.6% | 83.7% | 100.0% | 88 / 84 / 87 |
+| | GRPO | **92.7%** | **96.6%** | 95.8% | 100.0% | 99 / 95 / 93 |
+| | GRPO int8 | 92.0% | 96.2% | 95.4% | 100.0% | 99 / 95 / 91 |
+| **mixed_heldout** (267) | SFT | 41.3% | 56.2% | 46.0% | 98.1% | 60 / 54 / 50 |
+| | GRPO | 51.3% | 64.8% | 61.9% | 76.9% | 65 / 62 / 72 |
+| | GRPO int8 | 54.0% | 66.3% | 63.3% | 78.8% | 68 / 61 / 72 |
+
+### What the numbers say
+
+- **GRPO's gain survives whole conversations.** After a story, fully correct conversations go 74.0% -> 92.7% (seen wordings; tool
+  turns 83.7% -> 95.8%) and 41.3% -> 51.3% (new wordings, about two standard errors). Tool turns after the model's own earlier answers are
+  about as good as after gold ones (95.8% against 95.3% on mixed, 61.9% against 64.9% on mixed_heldout): earlier mistakes do not compound much at
+  two to three turns. Later turns are not clearly worse (99/95/93 against 88/84/87 before).
+- **The cost of Phase 10 shows again:** reply turns on new wordings fall (heldout 82% -> 72%, mixed_heldout 98% -> 77%): the model calls tools
+  when plain text is right.
+- **int8 changes nothing we can measure.** Per-turn tool numbers equal to the digit, conversations within noise (the sets that moved did
+  so in both directions), bits per byte within 0.0004. It costs a quarter of the memory (18.4 against 72.3 MB).
+- **int8 does not make decoding faster in PyTorch** (eager 79-92 tok/s against 109 for fp32 at batch 1): without a fused kernel the
+  weights are converted to floats on every step. On this model the saving is memory only.
+- **The T4 decode step is launch-bound, not memory-bound.** About 9 ms per step at batch 1, 8 and 32 (throughput grows linearly with the
+  batch up to 32), fp16 is not faster than fp32, the KV cache does not help. A CUDA graph removes the launch overhead: 2.5 to 3 ms per step at
+  batch 1 (fp16: 4.4x), 3.6 ms at batch 8 (3.2x). At batch 32 the graph attends over all 1,024 cache positions for every step instead of the
+  filled part, and in fp32 that loses to eager (0.6x); fp16 with a graph still wins (1.4x, 4,141 tok/s, the best throughput measured).
+- **Best configurations:** latency, fp16 + graph at batch 1 (407 tok/s, 3.7x the fp32 eager 109); throughput, fp16 + graph at batch 32 (4,141
+  tok/s, 1.2x the fp32 eager 3,420); memory, int8 weights (18 MB).
+- Caveats: one model, one GPU type, one seed; the graph decoder is not wired into the web server (the demo runs on the CPU); batching needs
+  equal-length prompts (no left-padding); speeds are of the decode loop alone (prefill excluded); the laptop numbers are noisy (other programs
+  running); the whole-conversation sets are the first 150 dialogues of each frozen set.
+
+### Cost
+| Kernel version | What | Session time |
+|---|---|---|
+| `tinygpt-infer` v1 | speed benchmark (GPU 0), int8 evaluation, whole-conversation evaluation of GRPO fp32, GRPO int8 and SFT; 09:31 to 10:13 | about 0.7 h |
+| `tinygpt-infer` v2 | the benchmark again with the CUDA-graph decoder and the shared int8 head; 10:22 to 10:26 | about 0.1 h |
+| **Total** | | **about 0.8 h** |
+
 ## Ablation tables (Phases 6-7)
 
 Fixed-token comparison at N tokens, plus fixed-time comparison at T minutes; at least 2 seeds where affordable.

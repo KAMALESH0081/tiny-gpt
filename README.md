@@ -21,8 +21,8 @@ Finding out honestly is the point.
 | A. Foundations | 0 Scaffold · 1 BPE tokenizer · 2 Data · 3 Baseline GPT · 4 Trainer | ✅ Phases 0–4 |
 | B. Fast | 5 Performance pass (compile, DDP, fused ops) | ✅ 47k → ~160k tokens/s (3.4×) on 2×T4 |
 | C. Clever | 6 Muon / WSD / recipe ablations · 7 MoE (MLA, MTP: study note only) · 8 Main run | ✅ 6: Muon beats AdamW by 0.016 bpb (−2.9%) on the 19M model · 7: MoE is 0.014 bpb better per token but 1.2–1.55× slower, not adopted · 8: 1.0B tokens, **0.533 bpb on stories, 1.162 on web text** |
-| D. Post-training | 9 SFT + tool calls · 10 DPO + GRPO | 9 ✅: 0% → 100% valid tool calls on seen wordings, 75% on unseen · 10 ⬜ |
-| E. Ship | 11 Inference + agent + demo · 12 Write-up | ⬜ |
+| D. Post-training | 9 SFT + tool calls · 10 DPO + GRPO | 9 ✅: 0% → 100% valid tool calls on seen wordings, 75% on unseen · 10 ✅: tool calls after a story 87% → 95% right (GRPO), an untuned DPO first collapsed the model |
+| E. Ship | 11 Inference + agent + demo · 12 Write-up | 11 ✅: int8 weights lose nothing (18 MB vs 72 MB), a CUDA graph decodes 3.7× faster at batch 1 · 12 ⬜ |
 
 Full plan with checklists: [docs/ROADMAP.md](docs/ROADMAP.md)
 
@@ -67,6 +67,12 @@ The dense 18.9M-parameter model on 1.0B tokens of TinyStories + FineWeb-Edu (Muo
 time): validation **0.533 bits per byte on stories and 1.162 on web text**. It writes coherent stories and fluent but mostly wrong web
 text; unpicked samples are in [docs/learning/08](docs/learning/08-main-pretraining-run.md). Numbers and caveats (one seed; a
 validation-metric bug found and fixed after the run): [EXPERIMENTS](docs/EXPERIMENTS.md).
+
+## Chat in the terminal (Phase 11)
+```bash
+python scripts/chat.py            # the GRPO model, tokens stream in, tool calls and results are shown
+python scripts/chat.py --int8     # the same with int8 weights (a quarter of the memory)
+```
 
 ## Chat with the SFT model (Phase 9)
 The SFT model (valid tool calls 0% -> 100% on wordings it saw, 75% on new ones; [EXPERIMENTS](docs/EXPERIMENTS.md), Phase 9) runs

@@ -1,0 +1,14 @@
+{
+  "id": "kamal2026/tinygpt-infer",
+  "title": "tinygpt infer",
+  "code_file": "infer_kaggle.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_tpu": "false",
+  "enable_internet": "false",
+  "dataset_sources": ["kamal2026/tinygpt-code", "kamal2026/tinygpt-sft16k", "kamal2026/tinygpt-grpo"],
+  "competition_sources": [],
+  "kernel_sources": ["kamal2026/tinygpt-sft"]
+}

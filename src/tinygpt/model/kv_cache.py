@@ -48,3 +48,26 @@ class KVCache:
     @property
     def nbytes(self) -> int:
         return (self.k.numel() + self.v.numel()) * self.k.element_size()
+
+
+class StaticKVCache(KVCache):
+    """A cache whose decode step has fixed shapes, so that a CUDA graph can record it (Phase 11).
+
+    Normal decoding slices the cache ``[:end]``, so the shapes grow every step and nothing can be
+    recorded. Here a decode step (one new token) writes its key/value at the position held in the
+    tensor ``decode_pos`` (``index_copy_``) and attends over the whole cache with a mask that hides
+    the positions after it (``GPT.forward`` builds the mask). The prefill (``decode_pos`` None)
+    behaves exactly like KVCache."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.decode_pos: torch.Tensor | None = None  # (1,) long, on the cache's device
+
+    def update(
+        self, layer: int, k: torch.Tensor, v: torch.Tensor, start: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.decode_pos is None:
+            return super().update(layer, k, v, start)
+        self.k[layer].index_copy_(2, self.decode_pos, k)
+        self.v[layer].index_copy_(2, self.decode_pos, v)
+        return self.k[layer], self.v[layer]

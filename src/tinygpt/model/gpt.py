@@ -19,7 +19,7 @@ from torch.utils.checkpoint import checkpoint
 
 from tinygpt.config import ModelConfig
 from tinygpt.model.attention import Attention, segment_causal_mask, segment_positions
-from tinygpt.model.kv_cache import KVCache
+from tinygpt.model.kv_cache import KVCache, StaticKVCache
 from tinygpt.model.loss import chunked_cross_entropy, masked_cross_entropy, softcap_logits
 from tinygpt.model.mlp import make_mlp
 from tinygpt.model.moe import MoE
@@ -109,10 +109,13 @@ class GPT(nn.Module):
             m.dropped.zero_()
         return stats
 
-    def new_cache(self, batch_size: int, dtype: torch.dtype | None = None) -> KVCache:
+    def new_cache(
+        self, batch_size: int, dtype: torch.dtype | None = None, static: bool = False
+    ) -> KVCache:
+        """``static``: a StaticKVCache for the fixed-shape decode step (inference/static_decode)."""
         c = self.cfg
-        p = self.tok_emb.weight
-        return KVCache(
+        p = self.final_norm.weight  # not tok_emb: an int8-quantized model has no float embedding
+        return (StaticKVCache if static else KVCache)(
             c.n_layer, batch_size, c.n_kv_head, c.seq_len, c.head_dim,
             dtype or p.dtype, p.device,
         )  # fmt: skip
@@ -124,6 +127,7 @@ class GPT(nn.Module):
         cache: KVCache | None = None,
         last_only: bool = False,
         segment_ids: torch.Tensor | None = None,
+        logits_from: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """idx: (B, T) token ids. Returns (logits, loss).
 
@@ -133,6 +137,8 @@ class GPT(nn.Module):
         last_only: return logits of the final position only (cheap decoding).
         segment_ids: (B, T), packed training rows: tokens with equal ids belong to one conversation.
                  Attention stays inside a segment and RoPE restarts at 0 in each (training only).
+        logits_from: return the logits of positions ``logits_from`` onwards only (no targets). RL
+                 scores a short answer after a long prompt and has no use for the prompt's logits.
 
         With ``cfg.ce_chunk_tokens > 0`` and targets given, the loss is computed chunk by chunk and
         the returned ``logits`` is None (the full logits are never built).
@@ -149,6 +155,13 @@ class GPT(nn.Module):
                     "segment_ids (packed training rows) cannot be used with a KV cache"
                 )
             positions, mask = segment_positions(segment_ids), segment_causal_mask(segment_ids)
+        elif cache is not None and getattr(cache, "decode_pos", None) is not None:
+            # fixed-shape decode step: the position is a tensor, the cache is read whole and the
+            # not-yet-written positions are masked out (see StaticKVCache)
+            positions = cache.decode_pos[:, None]  # (1, 1): broadcasts over the batch
+            mask = (torch.arange(cache.max_len, device=idx.device) <= cache.decode_pos)[
+                None, None, None, :
+            ]
 
         x = self.tok_emb(idx)
         recompute = self.cfg.checkpoint_blocks and self.training and cache is None
@@ -164,6 +177,8 @@ class GPT(nn.Module):
         x = self.final_norm(x)
         if last_only:
             x = x[:, -1:]
+        elif logits_from:
+            x = x[:, logits_from:]
         if targets is not None and self.cfg.ce_chunk_tokens > 0 and not last_only:
             z = self.cfg.z_loss if self.training else 0.0
             loss = chunked_cross_entropy(
