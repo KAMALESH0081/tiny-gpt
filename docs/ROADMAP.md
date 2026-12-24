@@ -182,9 +182,9 @@ Run on 2026-12-24 (D-027); about 0.8 Kaggle session hours.
   int8 kernel, the graph decoder inside the server and agent, left-padded batching.
 
 ### Phase 12: Write-up ⬜
-- [ ] README results section: charts, ablation tables, demo GIF
-- [ ] Model card + publish weights (optional, HF Hub)
-- [ ] LinkedIn/X post draft
+- [x] README results section: charts, ablation tables, demo GIF
+- [x] Model card + publish weights (Hugging Face and Kaggle, D-028)
+- [ ] LinkedIn/X post draft: parked, Kamal said not for now
 
 ---
 

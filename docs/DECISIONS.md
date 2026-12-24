@@ -676,3 +676,10 @@ conversations after a story: 74.0% -> 92.7% fully correct with GRPO (new wording
 **Caveats.** One model, one GPU type, one seed; the graph decoder is not in the server or the `Agent` (they run on the CPU in the demo);
 batched generation needs equal-length prompts; no fused int8 kernel (it is where int8 would also gain speed); the first 150 dialogues of each
 frozen set only; the laptop timings are noisy.
+
+## D-028: Publishing the model (Phase 12, 2026-12-24)
+**Context.** Kamal asked to publish the final model on Hugging Face and Kaggle, with descriptions and tags. No social post for now.
+**Decision.** Publish only the final SFT + GRPO model, public, under MIT (same as the code). The files are fp32 weights plus the model
+shape, and the tokenizer (`scripts/export_release.py`): the training checkpoint also holds optimizer moments (227 MB against 76 MB) and
+Kaggle paths, neither of use to a reader. Keep our own format (`torch.save` of a state dict) instead of imitating `transformers`, whose
+classes we never used. One model card (`docs/MODEL_CARD.md`) serves both sites and states the weaknesses with their numbers.

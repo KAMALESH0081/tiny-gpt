@@ -22,9 +22,41 @@ Finding out honestly is the point.
 | B. Fast | 5 Performance pass (compile, DDP, fused ops) | ✅ 47k → ~160k tokens/s (3.4×) on 2×T4 |
 | C. Clever | 6 Muon / WSD / recipe ablations · 7 MoE (MLA, MTP: study note only) · 8 Main run | ✅ 6: Muon beats AdamW by 0.016 bpb (−2.9%) on the 19M model · 7: MoE is 0.014 bpb better per token but 1.2–1.55× slower, not adopted · 8: 1.0B tokens, **0.533 bpb on stories, 1.162 on web text** |
 | D. Post-training | 9 SFT + tool calls · 10 DPO + GRPO | 9 ✅: 0% → 100% valid tool calls on seen wordings, 75% on unseen · 10 ✅: tool calls after a story 87% → 95% right (GRPO), an untuned DPO first collapsed the model |
-| E. Ship | 11 Inference + agent + demo · 12 Write-up | 11 ✅: int8 weights lose nothing (18 MB vs 72 MB), a CUDA graph decodes 3.7× faster at batch 1 · 12 ⬜ |
+| E. Ship | 11 Inference + agent + demo · 12 Write-up | 11 ✅: int8 weights lose nothing (18 MB vs 72 MB), a CUDA graph decodes 3.7× faster at batch 1 · 12 ✅ [results](#results) and published weights |
 
 Full plan with checklists: [docs/ROADMAP.md](docs/ROADMAP.md)
+
+## Results
+![A real chat with the final model, replayed as a terminal recording](docs/img/demo.gif)
+
+**Get the model:** [Hugging Face](https://huggingface.co/Kamalesh0081/tiny-gpt) · [Kaggle](https://www.kaggle.com/models/kamal2026/tinygpt)
+(weights, tokenizer and model card; MIT).
+
+### The optimizer matters most
+![Muon against AdamW at three model widths](docs/img/results-muon.png)
+
+Phase 6 took 114 runs. At equal tokens and at 18.9M parameters (100M tokens, the confirmation run):
+
+| Change | Val bits per byte | Verdict |
+|---|---|---|
+| AdamW, tuned | 0.5513 | |
+| Muon (rate found on a 3.7M proxy, not re-tuned) | **0.5352** | adopted |
+| Mixture of experts instead of the dense MLP (Muon) | 0.5211 | better per token, not at equal time: not adopted |
+| z-loss, logit soft-cap, ReLU², untied head (3.7M proxy) | within noise | not adopted |
+
+### Speed
+| What | Before | After |
+|---|---|---|
+| Training, 2×T4 (`torch.compile` + own data parallel) | 47k tokens/s (1×T4) | 149k to 163k tokens/s |
+| Decoding, batch 1, one T4 (CUDA graph, fp16) | 109 tokens/s | 407 tokens/s |
+| Weights (int8, no measurable quality loss) | 72 MB | 18 MB |
+
+### Tool calling
+![Tool calls before and after GRPO](docs/img/results-tool-calls.png)
+
+The base model made no valid tool call. SFT fixed that, and GRPO fixed most of the failures that appear after a story earlier in the
+conversation. The price: on new wordings the model calls a tool more often when plain text was right. All numbers, seeds and caveats:
+[EXPERIMENTS](docs/EXPERIMENTS.md).
 
 ## Model (default config)
 
@@ -112,4 +144,4 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - [learning/](docs/learning/): one study note per phase
 
 ## License
-MIT
+MIT, code and weights. The training data keep their own licenses (see the [model card](docs/MODEL_CARD.md)).
